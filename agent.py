@@ -75,6 +75,9 @@ def local(home):
     CREATE TABLE IF NOT EXISTS outbox(
         mid TEXT PRIMARY KEY,id TEXT,peer TEXT,body TEXT,status TEXT,expires INTEGER,
         next INTEGER DEFAULT 0,tries INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS dispatch(seq INTEGER PRIMARY KEY AUTOINCREMENT,mid TEXT UNIQUE NOT NULL);
+    INSERT INTO dispatch(mid) SELECT mid FROM outbox WHERE status='queued'
+        AND mid NOT IN (SELECT mid FROM dispatch) ORDER BY expires,rowid;
     CREATE TABLE IF NOT EXISTS inbox(
         mid TEXT,id TEXT,body TEXT,received INTEGER,PRIMARY KEY(id,mid));
     CREATE TABLE IF NOT EXISTS evidence(
@@ -361,6 +364,7 @@ class Agent:
                 "UPDATE outbox SET status='queued',expires=? WHERE mid=?",
                 (expiry, mid),
             )
+            self.db.execute("INSERT INTO dispatch(mid) VALUES(?)", (mid,))
 
     def prune(self, now):
         self.db.execute("DELETE FROM outbox WHERE status='draft' AND expires<=?", (now,))
@@ -371,6 +375,9 @@ class Agent:
         )
         self.db.execute("DELETE FROM outbox WHERE expires<?", (now - TTL,))
         self.db.execute("DELETE FROM commits WHERE mid NOT IN (SELECT mid FROM outbox)")
+        self.db.execute(
+            "DELETE FROM dispatch WHERE mid NOT IN (SELECT mid FROM outbox WHERE status='queued')"
+        )
         self.db.execute("DELETE FROM inbox WHERE received<?", (now - 7 * TTL,))
         self.db.execute("DELETE FROM notices WHERE latest<?", (now - 7 * TTL,))
         self.db.execute("DELETE FROM evidence WHERE at<=?", (now - 7 * TTL,))
@@ -435,15 +442,23 @@ class Agent:
                 )
         return self.packet("receipt", rid, mid, peer)
 
+    def ready(self, now):
+        # An earlier offline retry must not arrive after a later correction.
+        # Other relationships can continue independently while this one waits.
+        return self.one(
+            """SELECT o.* FROM outbox o JOIN dispatch d USING(mid)
+            WHERE o.status='queued' AND o.next<=? AND NOT EXISTS(
+                SELECT 1 FROM outbox prev JOIN dispatch earlier USING(mid)
+                WHERE prev.id=o.id AND prev.status='queued' AND earlier.seq<d.seq)
+            ORDER BY o.next,d.seq LIMIT 1""",
+            now,
+        )
+
     async def flush_one(self):
         now = int(self.clock())
         with self.db:
             self.prune(now)
-            row = self.one(
-                """SELECT * FROM outbox WHERE status='queued' AND next<=?
-                            ORDER BY next,rowid LIMIT 1""",
-                now,
-            )
+            row = self.ready(now)
             if not row:
                 return
             rid, peer, mid = row["id"], row["peer"], row["mid"]
@@ -617,9 +632,7 @@ class Agent:
                         refresh = time.monotonic() + 20
                     await self.flush_one()
                     # Drain a busy queue without creating a second WebSocket.
-                    ready = self.one(
-                        "SELECT 1 FROM outbox WHERE status='queued' AND next<=?", self.clock()
-                    )
+                    ready = self.ready(self.clock())
                     await asyncio.wait([task], timeout=0.5 if ready else 2)
                 if task.done():
                     await task
