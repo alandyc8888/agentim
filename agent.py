@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from collections import Counter
 from contextlib import closing
 import fcntl
 import getpass
@@ -29,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -112,6 +113,10 @@ def local(home):
     PRAGMA journal_mode=WAL;
     PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY,peer TEXT,active INTEGER);
+    CREATE TABLE IF NOT EXISTS contact_labels(
+        id TEXT PRIMARY KEY,peer TEXT NOT NULL,label TEXT NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS forget_label AFTER DELETE ON pins
+        BEGIN DELETE FROM contact_labels WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS outbox(
         mid TEXT PRIMARY KEY,id TEXT,peer TEXT,body TEXT,status TEXT,expires INTEGER,
         next INTEGER DEFAULT 0,tries INTEGER DEFAULT 0);
@@ -366,6 +371,34 @@ class Agent:
                 "DELETE FROM outbox WHERE id=? AND status IN ('draft','queued')", (rid,)
             )
 
+    def sync_labels(self, links):
+        # Display only. Identity and send approval always use the pinned peer.
+        names = {}
+        for row in links:
+            name = row.get("name")
+            if (
+                row["active"]
+                and isinstance(name, str)
+                and re.fullmatch(r"[a-zA-Z0-9._一-鿿㐀-䶿 -]{1,24}", name)
+                and name.strip()
+            ):
+                names[row["id"]] = " ".join(name.split())
+        counts = Counter(n.casefold() for n in names.values())
+        for pin in self.db.execute("SELECT id,peer FROM pins").fetchall():
+            rid, peer = pin["id"], pin["peer"]
+            label = names.get(rid)
+            if not label:
+                self.db.execute("DELETE FROM contact_labels WHERE id=?", (rid,))
+                continue
+            if counts[label.casefold()] > 1:
+                label += "（" + peer[:12] + "）"
+            self.db.execute(
+                """INSERT INTO contact_labels VALUES(?,?,?)
+                ON CONFLICT(id) DO UPDATE SET peer=excluded.peer,label=excluded.label
+                WHERE peer<>excluded.peer OR label<>excluded.label""",
+                (rid, peer, label),
+            )
+
     async def links(self):
         response = await self.rpc("links", **({"client": update_info()} if self.listener else {}))
         self.managed = self.managed or bool(response.get("managed"))
@@ -387,6 +420,7 @@ class Agent:
                     self.drop(pin["id"])
                     continue
                 self.db.execute("UPDATE pins SET active=? WHERE id=?", (row["active"], row["id"]))
+            self.sync_labels(links)
         for row in links:
             row["code"] = code(row["id"], self.me, row["peer"])
             row["muted"] = bool(self.one("SELECT 1 FROM muted WHERE id=?", row["id"]))
@@ -447,15 +481,19 @@ class Agent:
         remaining = 1600
         marks = ",".join("?" for _ in ids)
         for r in self.db.execute(
-            f"""SELECT substr(p.peer,1,12) AS account_code,i.body FROM digest_items d
+            f"""SELECT substr(p.peer,1,12) AS account_code,i.body,c.label AS sender_label FROM digest_items d
                 JOIN inbox i ON i.id=d.id AND i.mid=d.mid JOIN pins p ON p.id=d.id
+                LEFT JOIN contact_labels c ON c.id=p.id AND c.peer=p.peer
                 WHERE d.id IN ({marks}) ORDER BY i.rowid DESC LIMIT 3""",
             ids,
         ):
             size = len(encode(r["body"]))
             if size > remaining:
                 break
-            items.append(dict(r))
+            item = dict(r)
+            if item["sender_label"] is None:
+                del item["sender_label"]
+            items.append(item)
             remaining -= size
         return dict(
             event="agentim_digest",
