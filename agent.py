@@ -3,7 +3,7 @@
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import closing, ExitStack
+from contextlib import ExitStack, closing
 import fcntl
 import getpass
 import hashlib
@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -154,6 +154,8 @@ def local(home):
     CREATE TABLE IF NOT EXISTS event_config(
         id INTEGER PRIMARY KEY CHECK(id=1),pairs INTEGER,mail TEXT,until INTEGER,revision TEXT);
     INSERT OR IGNORE INTO event_config VALUES(1,1,'off',0,'');
+    CREATE TABLE IF NOT EXISTS update_fetch(
+        id INTEGER PRIMARY KEY CHECK(id=1),version TEXT NOT NULL,fetched INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS outgoing_alerts(id TEXT PRIMARY KEY,expires INTEGER);
     CREATE TABLE IF NOT EXISTS pair_alerts(
         id TEXT PRIMARY KEY,emitted INTEGER NOT NULL);
@@ -562,7 +564,9 @@ class Agent:
 
     def event_status(self):
         row = self.one("SELECT * FROM event_config WHERE id=1")
+        receipt = self.one("SELECT version,fetched FROM update_fetch WHERE id=1")
         return dict(
+            last_update_fetch=dict(receipt) if receipt else None,
             running=self.has_waiter(".event-watcher.lock"),
             pairs=bool(row["pairs"]),
             mail=row["mail"] if self.clock() < row["until"] else "off",
@@ -676,6 +680,11 @@ class Agent:
                 if mail:
                     events.append(mail)
             with self.db:
+                if old and old != revision:
+                    self.db.execute(
+                        "INSERT OR REPLACE INTO update_fetch VALUES(1,?,?)",
+                        (VERSION, int(self.clock())),
+                    )
                 self.db.execute("UPDATE event_config SET revision=? WHERE id=1", (revision,))
             return dict(
                 events=events,
