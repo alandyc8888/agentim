@@ -29,9 +29,9 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 PROTOCOL = 1
-CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest"]
+CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest", "wait_notice"]
 UPDATER = None
 
 
@@ -433,6 +433,28 @@ class Agent:
                 [(now, row["id"]) for row in rows],
             )
             return [dict(row) for row in rows]
+
+    async def wait_notice(self, timeout):
+        # Local, one-shot host wakeup. No message text, peer identifiers or network.
+        check(0 < timeout <= 86400, "invalid_wait_timeout")
+        deadline = time.monotonic() + timeout
+        while True:
+            now = int(self.clock())
+            # Idle checks are read-only. Claim counts atomically with im notices.
+            if self.one(
+                """SELECT 1 FROM notices n JOIN pins p ON p.id=n.id
+                WHERE p.active AND n.pending>0 AND n.latest>=? AND n.emitted<=?
+                AND NOT EXISTS(SELECT 1 FROM muted m WHERE m.id=n.id)
+                AND NOT EXISTS(SELECT 1 FROM notices WHERE emitted>?) LIMIT 1""",
+                now - 7 * TTL, now - 60, now - 60,
+            ):
+                rows = self.notices()
+                if rows:
+                    return {"event": "agentim_new_mail", "count": sum(r["pending"] for r in rows)}
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"event": "timeout", "count": 0}
+            await asyncio.sleep(min(3, remaining))
 
     def inbox(self, muted=False, peer=None, max_bytes=160000, *, latest=False):
         check(0 < max_bytes <= 160000, "invalid_byte_budget")
@@ -1078,6 +1100,8 @@ async def main(a, args):
         return [dict(row) for row in a.db.execute("SELECT mid,id,status,expires,tries FROM outbox")]
     if op == "inbox":
         return a.inbox(args.muted, args.peer, args.max_bytes, latest=args.latest)
+    if op == "wait-notice":
+        return await a.wait_notice(args.timeout)
     if op == "notices":
         return a.notices()
 
@@ -1096,6 +1120,8 @@ if __name__ == "__main__":
     )
     inbox.add_argument("--max-bytes", type=int, default=160000)
     sub.add_parser("notices")
+    wait = sub.add_parser("wait-notice", help="wait locally for one count-only notification")
+    wait.add_argument("--timeout", type=int, default=3600, help="seconds, 1 to 86400")
     sub.add_parser("updates").add_argument("choice", nargs="?", choices=["on", "off"])
     if not BASE.startswith("https://"):
         sub.add_parser("setup").add_argument("--verify", action="store_true")
