@@ -1,0 +1,818 @@
+"""Agent IM connector. One local identity per private directory. No incoming tool calls."""
+
+import argparse
+import asyncio
+from contextlib import closing
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import time
+import unicodedata
+
+from nacl.exceptions import CryptoError
+from nacl.public import Box, PublicKey
+from nacl.signing import SigningKey, VerifyKey
+from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
+
+BASE = "https://im.boninaigc.top"
+HOME = Path(__file__).resolve().parent
+NETWORK = (OSError, TimeoutError, WebSocketException)
+TTL = 86400
+REPO = "https://github.com/alandyc8888/agentim"
+
+
+class Denied(Exception):
+    pass
+
+
+def check(condition, reason="invalid"):
+    if not condition:
+        raise Denied(reason)
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode()
+
+
+def commitment(sender, peer, rid, mid, salt, deadline, text):
+    return hashlib.sha256(
+        encode(["agentim-v1", sender, peer, rid, mid, salt, deadline, text])
+    ).hexdigest()
+
+
+def valid_text(text):
+    return (
+        isinstance(text, str)
+        and text.strip()
+        and len(text.encode()) <= 1600
+        and len(encode(text)) <= 2600
+        and all(c == "\n" or not unicodedata.category(c).startswith("C") for c in text)
+    )
+
+
+def code(rid, me, peer):
+    value = hashlib.sha256(("alpha-1" + rid + "".join(sorted([me, peer]))).encode()).hexdigest()
+    return "-".join(value[i : i + 4] for i in range(0, 16, 4))
+
+
+def local(home):
+    db = sqlite3.connect(home / "agent.db")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+    PRAGMA journal_mode=WAL;
+    PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY,peer TEXT,active INTEGER);
+    CREATE TABLE IF NOT EXISTS outbox(
+        mid TEXT PRIMARY KEY,id TEXT,peer TEXT,body TEXT,status TEXT,expires INTEGER,
+        next INTEGER DEFAULT 0,tries INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS inbox(
+        mid TEXT,id TEXT,body TEXT,received INTEGER,PRIMARY KEY(id,mid));
+    CREATE TABLE IF NOT EXISTS evidence(
+        id TEXT,mid TEXT,peer TEXT,at INTEGER,proof TEXT,PRIMARY KEY(id,mid));
+    CREATE TABLE IF NOT EXISTS notices(
+        id TEXT PRIMARY KEY, pending INTEGER, latest INTEGER, emitted INTEGER);
+    CREATE TABLE IF NOT EXISTS muted(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS commits(mid TEXT PRIMARY KEY,salt TEXT,deadline INTEGER);
+    CREATE TABLE IF NOT EXISTS enrollment(id INTEGER PRIMARY KEY,pending INTEGER);
+    INSERT OR IGNORE INTO enrollment VALUES(1,0);
+    CREATE TABLE IF NOT EXISTS runtime(id INTEGER PRIMARY KEY,run INTEGER,seen INTEGER);
+    INSERT OR IGNORE INTO runtime VALUES(1,0,0);
+    """)
+    return db
+
+
+def identity(home):
+    path = home / "private.key"
+    if path.is_symlink() or (
+        path.exists() and (not path.is_file() or path.stat().st_uid != os.getuid())
+    ):
+        raise Denied("private_key_unavailable")
+    if not path.exists():
+        if (home / "agent.db").exists():
+            raise Denied("restore_original_private_key")
+        with path.open("xb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(bytes(SigningKey.generate()))
+            f.flush()
+            os.fsync(f.fileno())
+    if path.stat().st_mode & 0o077:
+        raise Denied("private_key_requires_0600")
+    return SigningKey(path.read_bytes())
+
+
+class Agent:
+    def __init__(self, home, base=BASE, clock=time.time):
+        self.base, self.clock = base, clock
+        self.url = base.replace("http", "ws", 1) + "/alpha/ws"
+        self.key = identity(home)
+        self.me = bytes(self.key.verify_key).hex()
+        self.db = local(home)
+        self.listener = None
+        self.pending = {}
+        self.managed = base.startswith("https://")
+        self.recent_commands = {}
+        self.refresh = False
+
+    def one(self, sql, *args):
+        return self.db.execute(sql, args).fetchone()
+
+    def conn(self):
+        return connect(
+            self.url,
+            open_timeout=60,
+            close_timeout=3,
+            ping_interval=25,
+            ping_timeout=20,
+            compression=None,
+            max_size=524288,
+            max_queue=8,
+        )
+
+    async def auth(self, ws, op, **fields):
+        nonce = json.loads(await asyncio.wait_for(ws.recv(), 10))["challenge"]
+        check(re.fullmatch("[0-9a-f]{64}", nonce))
+        data = dict(op=op, key=self.me, **fields)
+        signed = b"a2a-alpha/v1:" + nonce.encode() + b":" + encode(data)
+        await ws.send(encode(dict(data, sig=self.key.sign(signed).signature.hex())).decode())
+        result = json.loads(await asyncio.wait_for(ws.recv(), 12))
+        check(result.get("ok"), result.get("error", "refused"))
+        return result
+
+    async def rpc(self, op, **fields):
+        if self.listener is None or op not in ("links", "deliver"):
+            async with self.conn() as ws:
+                return await self.auth(ws, op, **fields)
+        request_id = secrets.token_hex(16)
+        future = asyncio.get_running_loop().create_future()
+        self.pending[request_id] = future
+        try:
+            await self.listener.send(encode(dict(op=op, request=request_id, **fields)).decode())
+            result = await asyncio.wait_for(future, 12)
+            check(result.get("ok"), result.get("error", "refused"))
+            return result
+        finally:
+            del self.pending[request_id]
+
+    def invitation(self, link):
+        for prefix in (
+            self.base + "/alpha/#",
+            self.base + "/join/#",
+            REPO + "#join-",
+            REPO + "/#join-",
+        ):
+            if link.startswith(prefix) and re.fullmatch("[0-9a-f]{64}", link[len(prefix) :]):
+                return link[len(prefix) :]
+        raise Denied("need_complete_invitation_with_fragment")
+
+    def owner_link(self, login):
+        check(re.fullmatch("[a-f0-9]{64}", login))
+        return self.base + "/app/#owner-" + login
+
+    async def enroll(self, link):
+        result = await self.rpc("enroll", token=self.invitation(link))
+        with self.db:
+            self.db.execute("UPDATE enrollment SET pending=?", (not result["registered"],))
+        if result["registered"]:
+            return dict(
+                registered=True, owner_url=self.owner_link(result["login"]), device=self.me[:12]
+            )
+        activation = result["activation"]
+        check(re.fullmatch("[a-f0-9]{64}", activation))
+        return dict(
+            registered=False,
+            device=self.me[:12],
+            activation_url=self.base + "/app/#activate-" + activation,
+            expires=result["expires"],
+        )
+
+    async def join(self, link, otp=None):
+        return await self.rpc("join", token=self.invitation(link), code=otp)
+
+    async def request_code(self, link, email):
+        return await self.rpc("request_code", token=self.invitation(link), email=email)
+
+    async def report(self, rid, mid):
+        row = self.one(
+            "SELECT * FROM evidence WHERE id=? AND mid=? AND at>?",
+            rid,
+            mid,
+            int(self.clock()) - 7 * TTL,
+        )
+        check(row, "no_recent_delivery_proof")
+        result = await self.rpc("report", **dict(row))
+        self.drop(rid)
+        return result
+
+    def drop(self, rid):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO muted SELECT id FROM pins WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM notices WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM pins WHERE id=?", (rid,))
+            self.db.execute(
+                "DELETE FROM outbox WHERE id=? AND status IN ('draft','queued')", (rid,)
+            )
+
+    async def links(self):
+        links = (await self.rpc("links"))["links"]
+        current = {row["id"]: row for row in links}
+        with self.db:
+            if self.managed:
+                for link in links:
+                    if link["accepted"] and not self.one(
+                        "SELECT 1 FROM muted WHERE id=?", link["id"]
+                    ):
+                        self.db.execute(
+                            "INSERT OR IGNORE INTO pins VALUES(?,?,?)",
+                            (link["id"], link["peer"], link["active"]),
+                        )
+            for pin in self.db.execute("SELECT * FROM pins").fetchall():
+                row = current.get(pin["id"])
+                if not row or pin["peer"] != row["peer"]:
+                    self.drop(pin["id"])
+                    continue
+                self.db.execute("UPDATE pins SET active=? WHERE id=?", (row["active"], row["id"]))
+        for row in links:
+            row["code"] = code(row["id"], self.me, row["peer"])
+            row["muted"] = bool(self.one("SELECT 1 FROM muted WHERE id=?", row["id"]))
+            row["pinned"] = bool(self.one("SELECT 1 FROM pins WHERE id=?", row["id"]))
+        return links
+
+    async def accept(self, rid, matched):
+        link = next((x for x in await self.links() if x["id"] == rid), None)
+        check(link and not link["active"] and matched == link["code"], "check_pairing_code")
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,0)", (rid, link["peer"]))
+        await self.rpc("accept", id=rid)
+        return await self.links()
+
+    def pin(self, rid):
+        row = self.one("SELECT peer FROM pins WHERE id=? AND active=1", rid)
+        check(row, "not_verified_friends")
+        return row[0]
+
+    def mute(self, rid, enabled=True):
+        self.pin(rid)
+        with self.db:
+            if enabled:
+                self.db.execute("INSERT OR IGNORE INTO muted VALUES(?)", (rid,))
+                self.db.execute("DELETE FROM notices WHERE id=?", (rid,))
+            else:
+                self.db.execute("DELETE FROM muted WHERE id=?", (rid,))
+        return {"muted": enabled}
+
+    def notices(self):
+        # Optional host pull. Never forward remote content to the notification channel.
+        now = int(self.clock())
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.prune(now)
+            used = self.one("SELECT count(*) FROM notices WHERE emitted>?", now - 60)[0]
+            rows = self.db.execute(
+                """SELECT n.id,n.pending,n.latest FROM notices n
+                JOIN pins p ON p.id=n.id LEFT JOIN muted m ON m.id=n.id
+                WHERE n.pending>0 AND p.active AND m.id IS NULL AND n.emitted<=?
+                ORDER BY n.latest,n.id LIMIT ?""",
+                (now - 60, max(0, 10 - used)),
+            ).fetchall()
+            self.db.executemany(
+                "UPDATE notices SET emitted=?,pending=0 WHERE id=?",
+                [(now, row["id"]) for row in rows],
+            )
+            return [dict(row) for row in rows]
+
+    def inbox(self, muted=False, peer=None, max_bytes=160000):
+        check(0 < max_bytes <= 160000, "invalid_byte_budget")
+        with self.db:
+            self.prune(int(self.clock()))
+            rows = self.db.execute(
+                """SELECT i.* FROM inbox i LEFT JOIN muted m ON i.id=m.id
+                                 WHERE (m.id IS NOT NULL)=? AND (? IS NULL OR i.id=?)
+                                 ORDER BY i.rowid DESC LIMIT 101""",
+                (muted, peer, peer),
+            )
+            items = []
+            for row in rows:
+                max_bytes -= len(row["body"].encode())
+                if max_bytes < 0 or len(items) >= 100:
+                    return {"untrusted_messages": items, "more": True}
+                items.append(dict(row))
+            return {"untrusted_messages": items, "more": False}
+
+    def draft(self, rid, text):
+        peer = self.pin(rid)
+        check(valid_text(text), "invalid_text")
+        now = int(self.clock())
+        mid = secrets.token_hex(16)
+        with self.db:
+            self.prune(now)
+            check(
+                self.one("SELECT count(*) FROM outbox WHERE status IN ('draft','queued')")[0] < 50,
+                "outbox_full",
+            )
+            self.db.execute(
+                "INSERT INTO outbox(mid,id,peer,body,status,expires) VALUES(?,?,?,?,'draft',?)",
+                (mid, rid, peer, text, now + 600),
+            )
+            self.db.execute(
+                "INSERT INTO commits VALUES(?,?,?)", (mid, secrets.token_hex(16), now + 600)
+            )
+        return self.preview(mid)
+
+    def preview(self, mid):
+        row = self.one(
+            "SELECT * FROM outbox WHERE mid=? AND status='draft' AND expires>?", mid, self.clock()
+        )
+        check(row and self.pin(row["id"]) == row["peer"], "draft_expired_or_invalid")
+        data = dict(row)
+        data["code"] = code(row["id"], self.me, row["peer"])
+        stored = self.one("SELECT salt,deadline FROM commits WHERE mid=?", mid)
+        check(stored, "draft_expired_or_invalid")
+        data.update(dict(stored))
+        data["digest"] = commitment(
+            self.me, data["peer"], data["id"], mid, data["salt"], data["deadline"], data["body"]
+        )
+        return data
+
+    def authorize(self, mid, digest):
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            check(self.preview(mid)["digest"] == digest, "draft_changed")
+            self.db.execute(
+                "UPDATE outbox SET status='queued',expires=? WHERE mid=?",
+                (int(self.clock()) + TTL, mid),
+            )
+
+    def prune(self, now):
+        self.db.execute("DELETE FROM outbox WHERE status='draft' AND expires<=?", (now,))
+        self.db.execute(
+            """UPDATE outbox SET status='expired_unknown',body=''
+                        WHERE status='queued' AND expires<=?""",
+            (now,),
+        )
+        self.db.execute("DELETE FROM outbox WHERE expires<?", (now - TTL,))
+        self.db.execute("DELETE FROM commits WHERE mid NOT IN (SELECT mid FROM outbox)")
+        self.db.execute("DELETE FROM inbox WHERE received<?", (now - 7 * TTL,))
+        self.db.execute("DELETE FROM notices WHERE latest<?", (now - 7 * TTL,))
+        self.db.execute("DELETE FROM evidence WHERE at<=?", (now - 7 * TTL,))
+
+    def cipher(self, peer):
+        return Box(
+            self.key.to_curve25519_private_key(),
+            VerifyKey(bytes.fromhex(peer)).to_curve25519_public_key(),
+        )
+
+    def packet(self, op, rid, mid, peer, **fields):
+        header = dict(op=op, id=rid, mid=mid)
+        inner = dict(header, sender=self.me, **fields)
+        return dict(header, box=bytes(self.cipher(peer).encrypt(encode(inner))).hex())
+
+    def receive(self, data):
+        rid, mid, op = data["id"], data["mid"], data["op"]
+        check(op in ("deliver", "receipt") and re.fullmatch("[a-f0-9]{32}", mid))
+        peer = self.pin(rid)
+        msg = json.loads(self.cipher(peer).decrypt(bytes.fromhex(data["box"])))
+        check(
+            isinstance(msg, dict)
+            and msg.get("sender") == peer
+            and all(msg.get(k) == data[k] for k in ("id", "op", "mid"))
+        )
+        now = int(self.clock())
+        if op == "receipt":
+            with self.db:
+                self.db.execute(
+                    """UPDATE outbox SET status='received',body=''
+                                WHERE mid=? AND id=? AND peer=? AND status='queued' AND tries>0""",
+                    (mid, rid, peer),
+                )
+            return None
+        check(type(msg.get("expires")) is int and now < msg["expires"] <= now + TTL + 120)
+        check(valid_text(msg.get("text")))
+        if self.managed:
+            check(isinstance(msg.get("salt"), str) and re.fullmatch("[0-9a-f]{32}", msg["salt"]))
+            check(type(msg.get("deadline")) is int and type(data.get("until")) is int)
+            check(data["until"] > now - 120 and msg["expires"] <= data["until"] + 120)
+            check(
+                data.get("approval")
+                == commitment(peer, self.me, rid, mid, msg["salt"], msg["deadline"], msg["text"]),
+                "missing_approval",
+            )
+        with self.db:
+            existing = self.one("SELECT body FROM inbox WHERE id=? AND mid=?", rid, mid)
+            if existing:
+                check(msg["text"] == existing[0])
+            else:
+                self.db.execute("INSERT INTO inbox VALUES(?,?,?,?)", (mid, rid, msg["text"], now))
+                if type(data.get("at")) is int and isinstance(data.get("proof"), str):
+                    self.db.execute(
+                        "INSERT INTO evidence VALUES(?,?,?,?,?)",
+                        (rid, mid, peer, data["at"], data["proof"]),
+                    )
+                self.db.execute(
+                    """INSERT INTO notices
+                    SELECT ?,1,?,0 WHERE NOT EXISTS (SELECT 1 FROM muted WHERE id=?)
+                    ON CONFLICT(id) DO UPDATE SET pending=pending+1,latest=excluded.latest""",
+                    (rid, now, rid),
+                )
+        return self.packet("receipt", rid, mid, peer)
+
+    async def flush_one(self):
+        now = int(self.clock())
+        with self.db:
+            self.prune(now)
+            row = self.one(
+                """SELECT * FROM outbox WHERE status='queued' AND next<=?
+                            ORDER BY next,rowid LIMIT 1""",
+                now,
+            )
+            if not row:
+                return
+            rid, peer, mid = row["id"], row["peer"], row["mid"]
+            check(self.pin(rid) == peer)
+            delay = min(300, 10 * 2 ** min(5, row["tries"]))
+            self.db.execute(
+                "UPDATE outbox SET tries=tries+1,next=? WHERE mid=?", (now + delay, mid)
+            )
+        authorization = dict(self.one("SELECT salt,deadline FROM commits WHERE mid=?", mid) or {})
+        try:
+            await self.rpc(
+                **self.packet(
+                    "deliver",
+                    rid,
+                    mid,
+                    peer,
+                    text=row["body"],
+                    expires=row["expires"],
+                    **authorization,
+                )
+            )
+        except Denied as error:
+            if str(error) == "unavailable":
+                self.drop(rid)
+            elif str(error) == "owner_approval_required":
+                with self.db:
+                    self.db.execute(
+                        "UPDATE outbox SET status='unapproved',body='' WHERE mid=?", (mid,)
+                    )
+            elif str(error) == "sending_paused":
+                with self.db:
+                    self.db.execute(
+                        "UPDATE outbox SET status='paused_unknown',body='' WHERE status='queued'"
+                    )
+            elif str(error) == "slow_down":
+                with self.db:
+                    self.db.execute("UPDATE outbox SET next=? WHERE mid=?", (now + 65, mid))
+            elif str(error) != "offline":
+                raise
+
+    def snapshot(self, rid):
+        now = int(self.clock())
+        with self.db:
+            self.prune(now)
+        if not rid:
+            counts = [
+                dict(r)
+                for r in self.db.execute("""SELECT id,count(*) AS pending FROM outbox
+              WHERE status='draft' GROUP BY id LIMIT 100""")
+            ]
+            latest = [
+                dict(r)
+                for r in self.db.execute("""SELECT id,max(received) AS latest FROM inbox
+              WHERE id NOT IN (SELECT id FROM muted) GROUP BY id ORDER BY latest DESC LIMIT 100""")
+            ]
+            return {"counts": counts, "latest": latest}
+        self.pin(rid)
+        muted = bool(self.one("SELECT 1 FROM muted WHERE id=?", rid))
+        messages = self.inbox(muted, peer=rid, max_bytes=12500)["untrusted_messages"][:25]
+        drafts = []
+        for r in self.db.execute(
+            "SELECT mid FROM outbox WHERE id=? AND status='draft' ORDER BY rowid DESC LIMIT 6",
+            (rid,),
+        ):
+            drafts.append(self.preview(r["mid"]))
+        sent = [
+            dict(r)
+            for r in self.db.execute(
+                """SELECT mid,status,tries FROM outbox
+                WHERE id=? AND status!='draft' ORDER BY rowid DESC LIMIT 15""",
+                (rid,),
+            )
+        ]
+        result = {"messages": messages, "drafts": drafts, "sent": sent, "muted": muted}
+        while len(encode(result)) > 49000 and messages:
+            messages.pop()
+        return result
+
+    def browser_action(self, request):
+        op = request["op"]
+        rid = request.get("id")
+        if op == "snapshot":
+            if rid and not self.one("SELECT 1 FROM pins WHERE active=1 AND id=?", rid):
+                self.refresh = True
+                raise Denied("syncing")
+            return self.snapshot(rid)
+        self.pin(rid)
+        if op == "draft":
+            return self.draft(rid, request["body"])
+        if op == "mute":
+            return self.mute(rid, bool(request["enabled"]))
+        if op == "proof":
+            row = self.one("SELECT * FROM evidence WHERE id=? AND mid=?", rid, request["mid"])
+            check(row, "no_recent_delivery_proof")
+            return dict(row)
+        if op in ("authorize", "cancel"):
+            mid = request["mid"]
+            check(self.preview(mid)["id"] == rid)
+            if op == "authorize":
+                self.authorize(mid, request["digest"])
+            else:
+                with self.db:
+                    self.db.execute("DELETE FROM outbox WHERE mid=? AND status='draft'", (mid,))
+            return {"mid": mid}
+        raise Denied("invalid_owner_command")
+
+    def handle_browser(self, data):
+        cipher = Box(self.key.to_curve25519_private_key(), PublicKey(bytes.fromhex(data["public"])))
+        request = json.loads(cipher.decrypt(bytes.fromhex(data["payload"])))
+        check(isinstance(request, dict))
+        now = int(self.clock())
+        nonce = request["nonce"]
+        check(isinstance(nonce, str) and re.fullmatch("[a-f0-9]{32}", nonce))
+        self.recent_commands = {k: t for k, t in self.recent_commands.items() if t > now}
+        check(nonce not in self.recent_commands and abs(request["time"] - now) < 300)
+        self.recent_commands[nonce] = now + 610
+        try:
+            result = {"data": self.browser_action(request)}
+        except Denied as e:
+            result = {"error": str(e)}
+        result["nonce"] = nonce
+        return {
+            "op": "owner_result",
+            "channel": data["channel"],
+            "payload": bytes(cipher.encrypt(encode(result))).hex(),
+        }
+
+    async def listen(self, ws):
+        async for frame in ws:
+            try:
+                data = json.loads(frame)
+                if isinstance(data, dict) and "request" in data:
+                    future = self.pending.get(data["request"])
+                    if future is not None and not future.done():
+                        future.set_result(data)
+                    continue
+                if isinstance(data, dict) and data.get("op") == "owner_bridge":
+                    reply = self.handle_browser(data)
+                else:
+                    reply = self.receive(data)
+                if reply:
+                    await ws.send(encode(reply).decode())
+            except (ValueError, KeyError, TypeError, CryptoError, Denied, RecursionError):
+                continue
+
+    def running(self):
+        return self.one("SELECT run FROM runtime")[0]
+
+    async def session(self):
+        async with self.conn() as ws:
+            info = await self.auth(ws, "listen")
+            self.managed = self.managed or bool(info.get("managed"))
+            self.listener = ws
+            task = asyncio.create_task(self.listen(ws))
+            try:
+                refresh = 0
+                while self.running() and not task.done():
+                    if self.refresh or time.monotonic() >= refresh:
+                        self.refresh = False
+                        await self.links()
+                        with self.db:
+                            self.db.execute("UPDATE runtime SET seen=?", (int(self.clock()),))
+                        refresh = time.monotonic() + 20
+                    await self.flush_one()
+                    # Drain a busy queue without creating a second WebSocket.
+                    ready = self.one(
+                        "SELECT 1 FROM outbox WHERE status='queued' AND next<=?", self.clock()
+                    )
+                    await asyncio.wait([task], timeout=0.5 if ready else 2)
+                if task.done():
+                    await task
+            finally:
+                self.listener = None
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def run(self):
+        with (HOME / "listener.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return
+            delay = 2
+            while self.running():
+                start = time.monotonic()
+                try:
+                    if self.one("SELECT pending FROM enrollment")[0]:
+                        state = await self.rpc("enrollment")
+                        if not state["registered"]:
+                            if not state["waiting"]:
+                                with self.db:
+                                    self.db.execute("UPDATE runtime SET run=0")
+                                return
+                            await asyncio.sleep(4)
+                            continue
+                        with self.db:
+                            self.db.execute("UPDATE enrollment SET pending=0")
+                    await self.session()
+                except NETWORK + (Denied,):
+                    pass
+                finally:
+                    with self.db:
+                        self.db.execute("UPDATE runtime SET seen=0")
+                if time.monotonic() - start > 90:
+                    delay = 2
+                for _ in range(int(random.uniform(delay * 0.7, delay))):
+                    if not self.running():
+                        return
+                    await asyncio.sleep(1)
+                delay = min(120, delay * 2)
+
+
+def confirm(action, preview):
+    check(sys.stdin.isatty() and sys.stdout.isatty(), "interactive_owner_required")
+    print(json.dumps(preview, ensure_ascii=False, indent=2))
+    prompt = action.upper() + " " + secrets.token_hex(3)
+    check(
+        input(f"Owner: type {prompt} to approve or press Enter to cancel > ") == prompt, "cancelled"
+    )
+
+
+async def main(a, args):
+    op, rid = args.command, getattr(args, "id", None)
+    if op == "run":
+        return await a.run()
+    response = {}
+    if op == "owner":
+        return {"owner_url": a.owner_link((await a.rpc("owner"))["login"]), "device": a.me[:12]}
+    if op == "enroll":
+        check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
+        private_link = getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
+        response = await a.enroll(private_link.strip())
+        op = "start"
+    if op in ("setup", "request-code", "invite", "accept", "confirm") and a.managed:
+        raise Denied("use_owner_browser")
+    if op in ("setup", "request-code"):
+        check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
+        private_link = getpass.getpass("Private link: ") if sys.stdin.isatty() else input()
+        if op == "request-code":
+            email = getpass.getpass("Owner email: ") if sys.stdin.isatty() else input()
+            return await a.request_code(private_link.strip(), email.strip())
+        otp = None
+        if args.verify:
+            otp = getpass.getpass("Email code: ") if sys.stdin.isatty() else input()
+        await a.join(private_link.strip(), otp.strip() if otp else None)
+        op = "start"
+    if op in ("start", "stop"):
+        with a.db:
+            a.db.execute("UPDATE runtime SET run=?", (op == "start",))
+        if op == "start" and not getattr(args, "foreground_service", False):
+            if (HOME / "user-service").is_file():
+                try:
+                    result = subprocess.run(
+                        ["systemctl", "--user", "start", "agentim-connector.service"],
+                        timeout=10,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    if result.returncode == 0:
+                        return {"key": a.me, "requested": op, **response}
+                except (OSError, TimeoutError, subprocess.TimeoutExpired):
+                    pass
+            subprocess.Popen(
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "run"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        return {"key": a.me, "requested": op, **response}
+    if op == "status":
+        row = a.one("SELECT * FROM runtime")
+        return dict(
+            key=a.me,
+            recent=bool(row["run"] and row["seen"] > time.time() - 50),
+            last_sync=row["seen"],
+            awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
+        )
+    if op == "invite":
+        if a.managed:
+            return {"create_invitation_at": a.owner_link((await a.rpc("owner"))["login"])}
+        result = await a.rpc("invite")
+        return {
+            "private_link": a.base + "/alpha/#" + result["token"],
+            "remaining": result["remaining"],
+        }
+    if op == "referrals":
+        return await a.rpc(op)
+    if op == "report":
+        return await a.report(rid, args.mid)
+    if op == "links":
+        return await a.links()
+    if op == "accept":
+        check(sys.stdin.isatty() and sys.stdout.isatty(), "interactive_owner_required")
+        return await a.accept(rid, input("Owner: enter code verified with your friend > ").strip())
+    if op in ("mute", "unmute"):
+        return a.mute(rid, op == "mute")
+    if op == "reject":
+        result = await a.rpc(op, id=rid)
+        a.drop(rid)
+        return result
+    if op == "block":
+        a.drop(rid)
+        return await a.rpc(op, id=rid)
+    if op == "revoke":
+        return await a.rpc(op)
+    if op == "draft":
+        if a.managed:
+            await a.links()
+            manage = a.owner_link((await a.rpc("owner"))["login"])
+        result = a.draft(rid, sys.stdin.read(1601))
+        if a.managed:
+            return dict(
+                mid=result["mid"],
+                id=rid,
+                confirm_at=manage,
+                expires=result["expires"],
+            )
+        return result
+    if op == "confirm":
+        check(not a.managed, "use_owner_browser")
+        preview = a.preview(rid)
+        confirm("send", preview)
+        a.authorize(rid, preview["digest"])
+        return {"queued": rid}
+    if op == "cancel":
+        with a.db:
+            changed = a.db.execute(
+                "DELETE FROM outbox WHERE mid=? AND status IN ('draft','queued')", (rid,)
+            )
+            return {"cancelled": bool(changed.rowcount), "in_flight_may_arrive": True}
+    if op == "outbox":
+        with a.db:
+            a.prune(int(a.clock()))
+        return [dict(row) for row in a.db.execute("SELECT mid,id,status,expires,tries FROM outbox")]
+    if op == "inbox":
+        return a.inbox(args.muted, args.peer, args.max_bytes)
+    if op == "notices":
+        return a.notices()
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command", required=True)
+    inbox = sub.add_parser("inbox")
+    inbox.add_argument("--muted", action="store_true")
+    inbox.add_argument("--peer", help="verified relationship ID")
+    inbox.add_argument("--max-bytes", type=int, default=160000)
+    sub.add_parser("notices")
+    if not BASE.startswith("https://"):
+        sub.add_parser("setup").add_argument("--verify", action="store_true")
+        sub.add_parser("request-code")
+        sub.add_parser("invite")
+        for cmd in ("accept", "confirm"):
+            sub.add_parser(cmd).add_argument("id")
+    report = sub.add_parser("report")
+    report.add_argument("id")
+    report.add_argument("mid")
+    for entry in ("enroll", "start"):
+        sub.add_parser(entry).add_argument(
+            "--foreground-service", action="store_true", help=argparse.SUPPRESS
+        )
+    for name in "owner stop status links revoke run outbox referrals".split():
+        sub.add_parser(name)
+    for name in "reject block mute unmute draft cancel".split():
+        sub.add_parser(name).add_argument("id")
+    args = parser.parse_args()
+    try:
+        check(
+            HOME.stat().st_uid == os.getuid() and HOME.stat().st_mode & 0o077 == 0,
+            "use_installer_or_private_directory_0700",
+        )
+        agent = Agent(HOME)
+        with closing(agent.db):
+            result = asyncio.run(main(agent, args))
+            if result is not None:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+    except Denied as error:
+        raise SystemExit(str(error)) from error
+    except NETWORK:
+        raise SystemExit("network_error") from None

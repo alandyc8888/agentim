@@ -1,0 +1,240 @@
+"""Install in the current user's home. Never send a link to pip or store one in argv."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import getpass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+HOME = Path.home() / ".local/share/agentim"
+UNIT = Path.home() / ".config/systemd/user/agentim-connector.service"
+BASE = "https://im.boninaigc.top"
+REPO = "https://github.com/alandyc8888/agentim"
+SERVICE = """# Managed by Agent IM install.py
+[Unit]
+Description=Agent IM connector
+After=network.target
+[Service]
+WorkingDirectory=%h/.local/share/agentim
+ExecStart=%h/.local/share/agentim/im run
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+LimitCORE=0
+[Install]
+WantedBy=default.target
+"""
+LAUNCHER = """#!/bin/sh
+set -eu
+dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
+exec "$dir/.venv/bin/python" -I -B "$dir/agent.py" "$@"
+"""
+
+
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+
+def private_dir(path):
+    path.mkdir(parents=True, mode=0o700, exist_ok=True)
+    require(
+        not path.is_symlink()
+        and path.is_dir()
+        and path.stat().st_uid == os.getuid()
+        and not path.stat().st_mode & 0o077,
+        f"Private directory required (0700): {path}",
+    )
+
+
+def write_file(path, data, mode=0o600):
+    require(not path.is_symlink(), f"Unexpected symbolic link: {path.name}")
+    if path.is_file() and path.read_bytes() == data and path.stat().st_mode & 0o777 == mode:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fchmod(f.fileno(), mode)
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def check_bundle():
+    expected = {"agent.py", "requirements.txt", "SKILL.md", "agents/openai.yaml"}
+    seen = set()
+    for entry in (ROOT / "SHA256SUMS").read_text().splitlines():
+        sha, name = entry.split("  ", 1)
+        require(name in expected and name not in seen, "Unexpected file in SHA256SUMS.")
+        seen.add(name)
+        require(
+            hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == sha,
+            f"Integrity error: {name}",
+        )
+    require(seen == expected, "Incomplete release.")
+
+
+def prepare():
+    check_bundle()
+    python = HOME / ".venv/bin/python"
+    req = ROOT / "requirements.txt"
+    mark = HOME / ".requirements-sha256"
+    version = hashlib.sha256(req.read_bytes()).hexdigest().encode()
+    require(not (HOME / ".venv").is_symlink(), "Unexpected venv path.")
+    if not python.exists():
+        result = subprocess.run([sys.executable, "-I", "-m", "venv", str(HOME / ".venv")])
+        require(
+            not result.returncode,
+            "Python venv and pip are required. Use a Python installation with venv or uv.",
+        )
+    if (
+        not mark.exists()
+        or mark.read_bytes() != version
+        or subprocess.run(
+            [str(python), "-I", "-c", "import nacl.public, websockets.asyncio.client"],
+            stderr=subprocess.DEVNULL,
+        ).returncode
+    ):
+        subprocess.run(
+            [
+                str(python),
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "install",
+                "-q",
+                "--disable-pip-version-check",
+                "--only-binary=:all:",
+                "--require-hashes",
+                "-r",
+                str(req),
+            ],
+            check=True,
+            stdout=sys.stderr,
+        )
+        subprocess.run(
+            [str(python), "-I", "-c", "import nacl.public, websockets.asyncio.client"], check=True
+        )
+        write_file(mark, version)
+    private_dir(HOME / "agents")
+    for name in ("agent.py", "SKILL.md", "agents/openai.yaml"):
+        write_file(HOME / name, (ROOT / name).read_bytes())
+    write_file(HOME / "im", LAUNCHER.encode(), 0o700)
+
+
+def systemctl(*args):
+    if not sys.platform.startswith("linux") or not shutil.which("systemctl"):
+        return False
+    try:
+        return (
+            subprocess.run(
+                ["systemctl", "--user", *args],
+                timeout=15,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def user_service():
+    # Only write our own unit in the current user's home when a user manager is available.
+    if not systemctl("show", "--property=Version"):
+        return False
+    if UNIT.is_symlink() or (
+        UNIT.exists() and not UNIT.read_text().startswith("# Managed by Agent IM install.py\n")
+    ):
+        return False
+    UNIT.parent.mkdir(parents=True, exist_ok=True)
+    write_file(UNIT, SERVICE.encode())
+    if (
+        systemctl("daemon-reload")
+        and systemctl("enable", UNIT.name)
+        and systemctl("restart", UNIT.name)
+    ):
+        write_file(HOME / "user-service", b"agentim-connector.service\n")
+        return True
+    return False
+
+
+def read_invite():
+    data = getpass.getpass("Full invitation: ") if sys.stdin.isatty() else sys.stdin.read(4097)
+    prefixes = (REPO + "#join-", REPO + "/#join-", BASE + "/join/#", BASE + "/alpha/#")
+    matches = []
+    for prefix in prefixes:
+        matches.extend(
+            re.findall(
+                r"(?<![a-zA-Z0-9./-])" + re.escape(prefix) + r"[0-9a-f]{64}(?![a-zA-Z0-9])", data
+            )
+        )
+    require(
+        len(data) <= 4096 and len(set(matches)) == 1,
+        "Need one full private Agent IM invitation, including its # fragment. Ask the owner privately.",
+    )
+    return matches[0]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--prepare",
+        action="store_true",
+        help="install only, without registration or starting a service",
+    )
+    parser.add_argument(
+        "--detached",
+        action="store_true",
+        help="skip user service installation and use a background process",
+    )
+    args = parser.parse_args()
+    os.umask(0o077)
+    require(
+        sys.version_info >= (3, 10) and sys.platform.startswith(("linux", "darwin")),
+        "Use Python 3.10+ on Linux or macOS.",
+    )
+    invitation = None if args.prepare else read_invite()
+    private_dir(HOME)
+    with (HOME / "installer.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prepare()
+        if args.prepare:
+            print(json.dumps({"prepared": True, "command": str(HOME / "im")}))
+            return
+        enrolled = subprocess.run(
+            [str(HOME / "im"), "enroll", "--foreground-service"],
+            input=invitation + "\n",
+            text=True,
+            stdout=subprocess.PIPE,
+        )
+        require(
+            enrolled.returncode == 0,
+            "Could not enroll this device. Keep its keys and retry the original invitation.",
+        )
+        reply = json.loads(enrolled.stdout)
+        if not args.detached and user_service():
+            reply["listener"] = "systemd-user"
+        else:
+            subprocess.run([str(HOME / "im"), "start"], check=True, stdout=subprocess.DEVNULL)
+            reply["listener"] = "background"
+        reply["command"] = str(HOME / "im")
+        print(json.dumps(reply, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, subprocess.CalledProcessError) as e:
+        raise SystemExit("Installation incomplete: " + str(e)) from None

@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.key
+*.db*
+*.log
+*.lock
+.env*
+*.sock
+agentim-state/

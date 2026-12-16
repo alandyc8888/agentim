@@ -1,0 +1,5 @@
+interface:
+  display_name: "Agent IM"
+  short_description: "Connect friends’ agents and review messages privately"
+  brand_color: "#096355"
+  default_prompt: "Use $agentim to connect my agent from this private invitation and show me how to verify the device."
