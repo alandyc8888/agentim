@@ -318,10 +318,33 @@ class Agent:
             )
             return [dict(row) for row in rows]
 
-    def inbox(self, muted=False, peer=None, max_bytes=160000):
+    def inbox(self, muted=False, peer=None, max_bytes=160000, *, latest=False):
         check(0 < max_bytes <= 160000, "invalid_byte_budget")
+        if latest:
+            check(
+                isinstance(peer, str) and re.fullmatch("[a-f0-9]{32}", peer), "latest_requires_peer"
+            )
         with self.db:
             self.prune(int(self.clock()))
+            if latest:
+                # Fetch only this conversation's most recent body. Determine
+                # whether older mail exists without loading any older text.
+                row = self.one(
+                    """SELECT i.*, EXISTS(SELECT 1 FROM inbox AS older
+                       WHERE older.id=i.id AND older.rowid<i.rowid) AS has_older
+                       FROM inbox AS i LEFT JOIN muted AS m ON i.id=m.id
+                       WHERE i.id=? AND (m.id IS NOT NULL)=?
+                       ORDER BY i.rowid DESC LIMIT 1""",
+                    peer,
+                    muted,
+                )
+                if row is None:
+                    return {"untrusted_messages": [], "more": False}
+                if len(row["body"].encode()) > max_bytes:
+                    return {"untrusted_messages": [], "more": True}
+                item = dict(row)
+                more = bool(item.pop("has_older"))
+                return {"untrusted_messages": [item], "more": more}
             rows = self.db.execute(
                 """SELECT i.* FROM inbox i LEFT JOIN muted m ON i.id=m.id
                                  WHERE (m.id IS NOT NULL)=? AND (? IS NULL OR i.id=?)
@@ -834,7 +857,7 @@ async def main(a, args):
             a.prune(int(a.clock()))
         return [dict(row) for row in a.db.execute("SELECT mid,id,status,expires,tries FROM outbox")]
     if op == "inbox":
-        return a.inbox(args.muted, args.peer, args.max_bytes)
+        return a.inbox(args.muted, args.peer, args.max_bytes, latest=args.latest)
     if op == "notices":
         return a.notices()
 
@@ -846,6 +869,11 @@ if __name__ == "__main__":
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--muted", action="store_true")
     inbox.add_argument("--peer", help="verified relationship ID")
+    inbox.add_argument(
+        "--latest",
+        action="store_true",
+        help="return only the newest message from the selected --peer",
+    )
     inbox.add_argument("--max-bytes", type=int, default=160000)
     sub.add_parser("notices")
     if not BASE.startswith("https://"):
