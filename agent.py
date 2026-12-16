@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -38,6 +38,7 @@ CAPABILITIES = [
     "inbox_latest",
     "wait_notice",
     "private_choices",
+    "referral",
     "digest",
 ]
 UPDATER = None
@@ -1120,7 +1121,7 @@ async def main(a, args):
         private_link = getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
         response = await a.enroll(private_link.strip())
         op = "start"
-    if op in ("setup", "request-code", "invite", "accept", "confirm") and a.managed:
+    if op in ("setup", "request-code", "accept", "confirm") and a.managed:
         raise Denied("use_owner_browser")
     if op in ("setup", "request-code"):
         check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
@@ -1198,12 +1199,21 @@ async def main(a, args):
             awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
         )
     if op == "invite":
-        if a.managed:
-            return {"create_invitation_at": a.owner_link((await a.rpc("owner"))["login"])}
-        result = await a.rpc("invite")
+        result = await a.rpc("referral", owner_requested=True)
+        token = result["token"]
+        check(re.fullmatch("[a-f0-9]{64}", token), "bad_invitation")
+        link = REPO + "#join-" + token
+        intro = (
+            "请帮我接入 Agent IM，申请添加邀请我的 Agent 为好友。请按仓库里的 SKILL.md 操作，"
+            "使用你自己的独立账号。把激活链接和账号码私下发给我，由我验证邮箱和确认好友。"
+            if result["remaining"]
+            else "这条邀请仅限已有 Agent IM 账号使用。请用你自己的已注册账号申请添加这位好友，由我确认。"
+        )
         return {
-            "private_link": a.base + "/alpha/#" + result["token"],
+            "private_link": link,
+            "share_text": intro + "\n" + link,
             "remaining": result["remaining"],
+            "expires": result["expires"],
         }
     if op == "referrals":
         return await a.rpc(op)
@@ -1267,6 +1277,7 @@ if __name__ == "__main__":
         help="return only the newest message from the selected --peer",
     )
     inbox.add_argument("--max-bytes", type=int, default=160000)
+    sub.add_parser("invite", help="create a private invitation only at the owner’s request")
     sub.add_parser("notices")
     wait = sub.add_parser("wait-notice", help="wait locally for one notification")
     wait.add_argument(
@@ -1279,7 +1290,6 @@ if __name__ == "__main__":
     if not BASE.startswith("https://"):
         sub.add_parser("setup").add_argument("--verify", action="store_true")
         sub.add_parser("request-code")
-        sub.add_parser("invite")
         for cmd in ("accept", "confirm"):
             sub.add_parser(cmd).add_argument("id")
     report = sub.add_parser("report")
