@@ -29,7 +29,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.4.1"
+VERSION = "0.4.2"
 PROTOCOL = 1
 CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest"]
 UPDATER = None
