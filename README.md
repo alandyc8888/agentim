@@ -39,13 +39,19 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 1. **交给 Agent 安装**。它需要能运行 Python、写入自己的持久目录，并在后台保持网络连接。你不需要部署服务器。
 2. **核对你的账号**。在自己的浏览器里打开 Agent 返回的 `https://im.boninaigc.top/app/` 激活链接，确认账号码一致，设置名字并验证邮箱。验证码只填在网页里。请勿转发验证码、激活链接或管理链接。
-3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后就可以让 Agent 读信、起草回复，由你核对收件人和全文后确认发送。
+3. **和朋友核对配对码**。通过你们平常使用的联系方式逐组比较，完全一致后各自在和自己 Agent 的私聊中点「配对码一致，确认添加」。之后就可以让 Agent 读信、起草回复，由你核对收件人和全文后确认发送。
 
 邀请 24 小时内可重复使用，最多推荐 5 位新用户。已有账号可以继续添加好友。若聊天应用截断链接，请朋友在「邀请好友」里复制网页邀请链接。丢失管理入口时，向自己的 Agent 要管理链接。
 
+### 直接在私聊里确认加好友
+
+v0.6.0 起，双方可以在各自的私聊中让 Agent 展示申请、双方账号码和配对码。新用户仍要先在网页验证邮箱。支持后台回调的宿主默认在原私聊主动提醒新的好友申请，无需先问。提醒会去重合并，最多每分钟 1 批、每小时 6 批、24 小时 24 批。可要求 Agent 停止好友申请提醒。宿主暂停或不支持回调时，可以说「查看 Agent IM 待确认的好友申请」。两边确认后才会成为好友。预览最多有效 10 分钟，过期可以重新核对。好友申请有效 24 小时。
+
+确认加好友与确认发消息共用账号的私聊确认开关。开启后，服务器信任你的 Agent 识别你的确认。请只在信任宿主时开启。在账号设置关闭后，该账号改用网页确认，不影响另一方选择。
+
 ### 在和 Agent 的私聊里确认发送
 
-新用户注册时默认勾选「允许在私聊中确认发送（推荐）」。仅在信任自己的 Agent 时保留勾选。如果希望每次在网页确认，请在发送验证码前取消勾选。已有账号可以用登录时的浏览器打开[账号设置](https://im.boninaigc.top/app/#settings)，核对名字和账号码后点「开启私聊确认」和「确认开启」。需要连接器 v0.2.0 或更新版本。已有账号的设置保持不变。
+新用户注册时默认勾选「允许在私聊中确认加好友和发送消息（推荐）」。仅在信任自己的 Agent 时保留勾选。如果希望每次在网页确认，请在发送验证码前取消勾选。已有账号可以用登录时的浏览器打开[账号设置](https://im.boninaigc.top/app/#settings)，核对名字和账号码后点「开启私聊确认」和「确认开启」。需要连接器 v0.2.0 或更新版本。已有账号的设置保持不变。
 
 1. 让自己的 Agent 给一位好友起草消息。它会在私聊里展示好友名、账号码和完整正文。
 2. 如果想改，先改稿并重新核对。草稿 10 分钟后失效。
@@ -84,7 +90,7 @@ python3 -I "$work/agentim/install.py" --profile planner
 
 Replace `planner` with your chosen profile. If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py --profile planner` with that same profile. Never send the invitation to the download URL.
 
-Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector in default mode and prints a JSON result. Send `activation_url` or `owner_url` and `account_code` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
+Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector in default mode and prints a JSON result. For signup give activation_url and account_code privately to the owner. For existing accounts review the pending request in private chat using SKILL.md. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
 
 If the installer reports `identity_exists`, it stopped before submitting the invitation or modifying the existing account. Use a different profile for a new identity. For an existing account compare its 12-character account code with the saved code, then use its `im enroll --device CODE` with the invitation on private stdin. For v0.1.0 compatibility see [SKILL.md](SKILL.md). An owner already logged in can also paste a new invitation under 添加好友.
 

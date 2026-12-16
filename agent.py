@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.5.3"
+VERSION = "0.6.0"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -39,6 +39,8 @@ CAPABILITIES = [
     "wait_notice",
     "private_choices",
     "referral",
+    "private_pairing",
+    "pair_alerts",
     "digest",
 ]
 UPDATER = None
@@ -136,6 +138,12 @@ def local(home):
     CREATE TRIGGER IF NOT EXISTS clear_digest AFTER DELETE ON notices
         BEGIN DELETE FROM digest_items WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS muted(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS pending_pairs(
+        id TEXT PRIMARY KEY,incoming INTEGER,expires INTEGER);
+    CREATE TABLE IF NOT EXISTS pair_alerts(
+        id TEXT PRIMARY KEY,emitted INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS pair_previews(
+        id TEXT PRIMARY KEY,preview TEXT,ticket TEXT,deadline INTEGER,code TEXT);
     CREATE TABLE IF NOT EXISTS chat_previews(
         mid TEXT PRIMARY KEY, digest TEXT NOT NULL, ticket TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS commits(mid TEXT PRIMARY KEY,salt TEXT,deadline INTEGER);
@@ -333,6 +341,8 @@ class Agent:
         if result["registered"]:
             return dict(
                 registered=True,
+                relationship_id=result["id"],
+                next_action="Run im links. For an unconfirmed request use im pair-preview RID in this private chat.",
                 owner_url=self.owner_link(result["login"]),
                 **owner_codes(self.me, result),
             )
@@ -341,6 +351,7 @@ class Agent:
         return dict(
             registered=False,
             **owner_codes(self.me, result),
+            next_action="Owner verifies email on the activation page. Wait for the outgoing request with im wait-pair outgoing. Never auto-accept.",
             activation_url=self.base + "/app/#activate-" + activation,
             expires=result["expires"],
         )
@@ -367,6 +378,8 @@ class Agent:
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO muted SELECT id FROM pins WHERE id=?", (rid,))
             self.db.execute("DELETE FROM notices WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM pending_pairs WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM pair_previews WHERE id=?", (rid,))
             self.db.execute("DELETE FROM pins WHERE id=?", (rid,))
             self.db.execute(
                 "DELETE FROM outbox WHERE id=? AND status IN ('draft','queued')", (rid,)
@@ -422,8 +435,26 @@ class Agent:
                     continue
                 self.db.execute("UPDATE pins SET active=? WHERE id=?", (row["active"], row["id"]))
             self.sync_labels(links)
+            if self.managed:
+                self.db.execute("DELETE FROM pending_pairs")
+                self.db.executemany(
+                    "INSERT INTO pending_pairs VALUES(?,?,?)",
+                    [
+                        (r["id"], int(r["incoming"]), r["expires"])
+                        for r in links
+                        if not r["accepted"] and not r["active"] and "incoming" in r
+                    ],
+                )
+                self.db.execute(
+                    "DELETE FROM pair_previews WHERE deadline<=? OR id NOT IN (SELECT id FROM pending_pairs)",
+                    (int(self.clock()),),
+                )
         for row in links:
             row["code"] = code(row["id"], self.me, row["peer"])
+            if self.managed and not row["accepted"] and not row["active"]:
+                row["next_action"] = (
+                    "Show im pair-preview RID to the owner privately. No automatic acceptance."
+                )
             row["muted"] = bool(self.one("SELECT 1 FROM muted WHERE id=?", row["id"]))
             row["pinned"] = bool(self.one("SELECT 1 FROM pins WHERE id=?", row["id"]))
         if self.listener and UPDATER:
@@ -437,6 +468,116 @@ class Agent:
                 if await asyncio.to_thread(UPDATER["stage"], HOME, response["update"], self.me):
                     self.restart_for_update = True
         return links
+
+    def claim_pair_alert(self, incoming, since):
+        # Deduplicate across simultaneous waiters, listener restarts and repeated links().
+        now = int(self.clock())
+        query = """SELECT p.id FROM pending_pairs p LEFT JOIN pair_alerts a ON a.id=p.id
+                 WHERE p.incoming=? AND p.expires>? AND p.expires>=? AND a.id IS NULL
+                 ORDER BY p.expires,p.id LIMIT 50"""
+        args = (int(incoming), now, since + TTL)
+        if not self.one(query, *args):
+            return None
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute("DELETE FROM pair_alerts WHERE emitted<=?", (now - TTL,))
+            if incoming:
+                usage = self.one(
+                    """SELECT COUNT(DISTINCT emitted),
+                    COUNT(DISTINCT CASE WHEN emitted>? THEN emitted END), MAX(emitted)
+                    FROM pair_alerts WHERE emitted>0""",
+                    now - 3600,
+                )
+                if usage[0] >= 24 or usage[1] >= 6 or (usage[2] and usage[2] > now - 60):
+                    return None
+            ids = [r["id"] for r in self.db.execute(query, args)]
+            if not ids:
+                return None
+            if incoming:
+                self.db.executemany(
+                    "INSERT INTO pair_alerts VALUES(?,?)", [(rid, now) for rid in ids]
+                )
+            return dict(
+                event="pair_pending",
+                incoming=incoming,
+                ids=ids,
+                count=len(ids),
+                next_action="Notify the owner in this private chat now. Use im pair-preview RID for the specific request. Never auto-accept.",
+            )
+
+    async def wait_pair(self, incoming, timeout, since):
+        check(
+            (0 < timeout <= TTL or (incoming and timeout == 0)) and 0 <= since < 2**62,
+            "invalid_wait_timeout",
+        )
+        end = time.monotonic() + timeout if timeout else None
+        while True:
+            result = self.claim_pair_alert(incoming, since)
+            if result:
+                return result
+            if end is not None and time.monotonic() >= end:
+                return dict(event="timeout", ids=[])
+            await asyncio.sleep(3 if end is None else max(0, min(end - time.monotonic(), 3)))
+
+    async def pair_preview(self, rid):
+        data = await self.rpc("pair_prepare", id=rid)
+        peer = data["peer"]
+        check(data["id"] == rid and code(rid, self.me, peer) == data["code"], "check_pairing_code")
+        pin = self.one("SELECT peer FROM pins WHERE id=?", rid)
+        check(not pin or pin["peer"] == peer, "pair_preview_changed")
+        result = dict(
+            id=rid,
+            owner_account_code=self.me[:12],
+            peer_account_code=peer[:12],
+            name=data["name"],
+            code=data["code"],
+            incoming=data["incoming"],
+            expires=data["expires"],
+            confirmation=data["confirmation"],
+        )
+        if data["confirmation"] == "web":
+            return dict(
+                **result,
+                confirm_at=self.owner_link(data["login"]),
+                next_action="Private chat confirmation is off. Only the owner may use this web page.",
+            )
+        check(data["confirmation"] == "owner_chat", "invalid_confirmation")
+        ref = secrets.token_hex(16)
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO pair_previews VALUES(?,?,?,?,?)",
+                (rid, ref, data["ticket"], data["deadline"], data["code"]),
+            )
+        return dict(
+            **result,
+            preview=ref,
+            deadline=data["deadline"],
+            choices=["暂不添加", "配对码一致，确认添加"],
+            next_action="Privately show both account codes, peer name and full pairing code. Ask the owner to compare with their friend independently. Offer native choices. Only after explicit confirmation for this preview use im pair-confirm RID --preview REF --code CODE --owner-confirmed. Never accept automatically.",
+        )
+
+    async def pair_confirm(self, rid, ref, matched, confirmed):
+        check(confirmed is True, "owner_confirmation_required")
+        item = self.one("SELECT * FROM pair_previews WHERE id=? AND preview=?", rid, ref)
+        check(item and item["deadline"] > self.clock(), "pair_preview_expired")
+        check(matched == item["code"], "check_pairing_code")
+        result = await self.rpc(
+            "pair_confirm",
+            id=rid,
+            ticket=item["ticket"],
+            deadline=item["deadline"],
+            code=matched,
+            owner_confirmed=True,
+        )
+        with self.db:
+            self.db.execute("DELETE FROM pair_previews WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM pending_pairs WHERE id=?", (rid,))
+        return dict(
+            id=rid,
+            accepted=result["accepted"],
+            active=result["active"],
+            next_action="Check im links for the latest status. Only active means both owners confirmed.",
+        )
 
     async def accept(self, rid, matched):
         link = next((x for x in await self.links() if x["id"] == rid), None)
@@ -1182,6 +1323,7 @@ async def main(a, args):
             account_code=a.me[:12],
             device_id=installation_id(device_key)[:16] if device_key else None,
             client_version=VERSION,
+            pair_alerts="If no watcher is running, start one background im wait-pair incoming --timeout 0 with private completion callbacks when supported. Respect owner opt-out.",
             **skill_info(HOME),
             running_version=(HOME / ".running-version").read_text()
             if row["run"]
@@ -1211,6 +1353,8 @@ async def main(a, args):
         )
         return {
             "private_link": link,
+            "issued": result["expires"] - TTL,
+            "next_action": "Give share_text to the owner now. Keep one private background im wait-pair incoming --timeout 0 if supported. On pair_pending notify and re-arm. Never approve automatically.",
             "share_text": intro + "\n" + link,
             "remaining": result["remaining"],
             "expires": result["expires"],
@@ -1219,6 +1363,12 @@ async def main(a, args):
         return await a.rpc(op)
     if op == "report":
         return await a.report(rid, args.mid)
+    if op == "wait-pair":
+        return await a.wait_pair(args.direction == "incoming", args.timeout, args.since)
+    if op == "pair-preview":
+        return await a.pair_preview(rid)
+    if op == "pair-confirm":
+        return await a.pair_confirm(rid, args.preview, args.code, args.owner_confirmed)
     if op == "links":
         return await a.links()
     if op == "accept":
@@ -1278,6 +1428,16 @@ if __name__ == "__main__":
     )
     inbox.add_argument("--max-bytes", type=int, default=160000)
     sub.add_parser("invite", help="create a private invitation only at the owner’s request")
+    pair_wait = sub.add_parser("wait-pair")
+    pair_wait.add_argument("direction", choices=("incoming", "outgoing"))
+    pair_wait.add_argument("--timeout", type=int, default=1800)
+    pair_wait.add_argument("--since", type=int, default=0)
+    sub.add_parser("pair-preview").add_argument("id")
+    pair = sub.add_parser("pair-confirm")
+    pair.add_argument("id")
+    pair.add_argument("--preview", required=True)
+    pair.add_argument("--code", required=True)
+    pair.add_argument("--owner-confirmed", action="store_true")
     sub.add_parser("notices")
     wait = sub.add_parser("wait-notice", help="wait locally for one notification")
     wait.add_argument(
