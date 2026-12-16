@@ -94,13 +94,14 @@ def local(home):
     return db
 
 
-def identity(home):
+def identity(home, *, enrolling=False, device=None):
     path = home / "private.key"
     if path.is_symlink() or (
         path.exists() and (not path.is_file() or path.stat().st_uid != os.getuid())
     ):
         raise Denied("private_key_unavailable")
     if not path.exists():
+        check(device is None, "device_not_found")
         if (home / "agent.db").exists():
             raise Denied("restore_original_private_key")
         with path.open("xb") as f:
@@ -108,16 +109,40 @@ def identity(home):
             f.write(bytes(SigningKey.generate()))
             f.flush()
             os.fsync(f.fileno())
+    elif enrolling and device is None:
+        raise Denied(
+            "identity_exists: verify this assistant's saved code, then use im enroll --device CODE"
+        )
     if path.stat().st_mode & 0o077:
         raise Denied("private_key_requires_0600")
-    return SigningKey(path.read_bytes())
+    key = SigningKey(path.read_bytes())
+    if device is not None:
+        check(bytes(key.verify_key).hex()[:12] == device, "device_code_mismatch")
+    return key
+
+
+def managed_unit(home):
+    """A profile can start only its own installed user service."""
+    marker = home / "user-service"
+    if marker.is_symlink() or not marker.is_file():
+        return None
+    data = Path.home().resolve() / ".local/share"
+    if home == data / "agentim":
+        name = "agentim-connector.service"
+    elif home.parent == data / "agentim-profiles" and re.fullmatch(
+        r"[a-z][a-z0-9_-]{0,31}", home.name
+    ):
+        name = f"agentim-connector-{home.name}.service"
+    else:
+        return None
+    return name if marker.read_text().strip() == name else None
 
 
 class Agent:
-    def __init__(self, home, base=BASE, clock=time.time):
+    def __init__(self, home, base=BASE, clock=time.time, *, enrolling=False, device=None):
         self.base, self.clock = base, clock
         self.url = base.replace("http", "ws", 1) + "/alpha/ws"
-        self.key = identity(home)
+        self.key = identity(home, enrolling=enrolling, device=device)
         self.me = bytes(self.key.verify_key).hex()
         self.db = local(home)
         self.listener = None
@@ -340,7 +365,9 @@ class Agent:
 
     def preview(self, mid):
         row = self.one(
-            "SELECT * FROM outbox WHERE mid=? AND status='draft' AND expires>?", mid, self.clock()
+            "SELECT * FROM outbox WHERE mid=? AND status='draft' AND expires>?",
+            mid,
+            self.clock(),
         )
         check(row and self.pin(row["id"]) == row["peer"], "draft_expired_or_invalid")
         data = dict(row)
@@ -682,7 +709,8 @@ def confirm(action, preview):
     print(json.dumps(preview, ensure_ascii=False, indent=2))
     prompt = action.upper() + " " + secrets.token_hex(3)
     check(
-        input(f"Owner: type {prompt} to approve or press Enter to cancel > ") == prompt, "cancelled"
+        input(f"Owner: type {prompt} to approve or press Enter to cancel > ") == prompt,
+        "cancelled",
     )
 
 
@@ -718,10 +746,11 @@ async def main(a, args):
         with a.db:
             a.db.execute("UPDATE runtime SET run=?", (op == "start",))
         if op == "start" and not getattr(args, "foreground_service", False):
-            if (HOME / "user-service").is_file():
+            unit = managed_unit(HOME)
+            if unit:
                 try:
                     result = subprocess.run(
-                        ["systemctl", "--user", "start", "agentim-connector.service"],
+                        ["systemctl", "--user", "start", unit],
                         timeout=10,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
@@ -742,6 +771,7 @@ async def main(a, args):
         row = a.one("SELECT * FROM runtime")
         return dict(
             key=a.me,
+            device=a.me[:12],
             recent=bool(row["run"] and row["seen"] > time.time() - 50),
             last_sync=row["seen"],
             awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
@@ -828,7 +858,14 @@ if __name__ == "__main__":
     report.add_argument("id")
     report.add_argument("mid")
     for entry in ("enroll", "start"):
-        sub.add_parser(entry).add_argument(
+        command = sub.add_parser(entry)
+        if entry == "enroll":
+            command.add_argument(
+                "--device",
+                metavar="CODE",
+                help="required to reuse a known device; check its 12-character public code first",
+            )
+        command.add_argument(
             "--foreground-service",
             "--hosted",
             action="store_true",
@@ -844,7 +881,9 @@ if __name__ == "__main__":
             HOME.stat().st_uid == os.getuid() and HOME.stat().st_mode & 0o077 == 0,
             "use_installer_or_private_directory_0700",
         )
-        agent = Agent(HOME)
+        agent = Agent(
+            HOME, enrolling=args.command == "enroll", device=getattr(args, "device", None)
+        )
         with closing(agent.db):
             result = asyncio.run(main(agent, args))
             if result is not None:

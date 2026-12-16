@@ -18,7 +18,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 HOME = Path.home() / ".local/share/agentim"
-UNIT = Path.home() / ".config/systemd/user/agentim-connector.service"
+UNITS = Path.home() / ".config/systemd/user"
 BASE = "https://im.boninaigc.top"
 REPO = "https://github.com/alandyc8888/agentim"
 SERVICE = """# Managed by Agent IM install.py
@@ -26,8 +26,8 @@ SERVICE = """# Managed by Agent IM install.py
 Description=Agent IM connector
 After=network.target
 [Service]
-WorkingDirectory=%h/.local/share/agentim
-ExecStart=%h/.local/share/agentim/im run
+WorkingDirectory=%h/{directory}
+ExecStart=%h/{directory}/im run
 Restart=on-failure
 RestartSec=5
 UMask=0077
@@ -85,20 +85,46 @@ def check_bundle():
     require(seen == expected, "Incomplete release.")
 
 
-def prepare():
+def install_home(profile):
+    if profile is None:
+        return HOME
+    require(
+        re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", profile),
+        "Use 1-32 lowercase letters, digits, _ or - for the profile. Start with a letter.",
+    )
+    parent = HOME.parent / "agentim-profiles"
+    private_dir(parent)
+    return parent / profile
+
+
+def ensure_unused(home):
+    # An existing profile may belong to a different assistant under this OS user.
+    # Refuse before changing files, starting a process, or contacting the relay.
+    require(
+        not any(
+            (home / name).exists() or (home / name).is_symlink()
+            for name in ("private.key", "agent.db")
+        ),
+        "identity_exists: No invitation submitted. Choose an unused --profile NAME for "
+        "a separate identity. Only for your own device, verify the saved code and use "
+        "that installation's im enroll --device CODE. See SKILL.md for older versions.",
+    )
+
+
+def prepare(home):
     check_bundle()
-    python = HOME / ".venv/bin/python"
+    python = home / ".venv/bin/python"
     req = ROOT / "requirements.txt"
-    mark = HOME / ".requirements-sha256"
+    mark = home / ".requirements-sha256"
     version = hashlib.sha256(req.read_bytes()).hexdigest().encode()
-    require(not (HOME / ".venv").is_symlink(), "Unexpected venv path.")
+    require(not (home / ".venv").is_symlink(), "Unexpected venv path.")
     if not python.exists():
         result = subprocess.run(
-            [sys.executable, "-I", "-m", "venv", str(HOME / ".venv")], stdout=sys.stderr
+            [sys.executable, "-I", "-m", "venv", str(home / ".venv")], stdout=sys.stderr
         )
         if result.returncode and not python.exists() and shutil.which("uv"):
             subprocess.run(
-                ["uv", "venv", "--python", sys.executable, str(HOME / ".venv")],
+                ["uv", "venv", "--python", sys.executable, str(home / ".venv")],
                 check=True,
                 stdout=sys.stderr,
             )
@@ -110,7 +136,7 @@ def prepare():
         [str(python), "-I", "-c", "import sys;print(sys.prefix)"], text=True
     ).strip()
     require(
-        Path(prefix).resolve() == (HOME / ".venv").resolve(),
+        Path(prefix).resolve() == (home / ".venv").resolve(),
         "Refusing to modify a non-isolated Python installation.",
     )
     if (
@@ -160,13 +186,14 @@ def prepare():
             stdout=sys.stderr,
         )
         subprocess.run(
-            [str(python), "-I", "-c", "import nacl.public, websockets.asyncio.client"], check=True
+            [str(python), "-I", "-c", "import nacl.public, websockets.asyncio.client"],
+            check=True,
         )
         write_file(mark, version)
-    private_dir(HOME / "agents")
+    private_dir(home / "agents")
     for name in ("agent.py", "SKILL.md", "agents/openai.yaml"):
-        write_file(HOME / name, (ROOT / name).read_bytes())
-    write_file(HOME / "im", LAUNCHER.encode(), 0o700)
+        write_file(home / name, (ROOT / name).read_bytes())
+    write_file(home / "im", LAUNCHER.encode(), 0o700)
 
 
 def systemctl(*args):
@@ -186,24 +213,27 @@ def systemctl(*args):
         return False
 
 
-def user_service():
+def user_service(home, profile):
     # Only write our own unit in the current user's home when a user manager is available.
     if Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() != Path.home().resolve():
         return False
     if not systemctl("show", "--property=Version"):
         return False
-    if UNIT.is_symlink() or (
-        UNIT.exists() and not UNIT.read_text().startswith("# Managed by Agent IM install.py\n")
+    name = "agentim-connector" + ("-" + profile if profile else "") + ".service"
+    unit = UNITS / name
+    directory = home.relative_to(Path.home()).as_posix()
+    if unit.is_symlink() or (
+        unit.exists() and not unit.read_text().startswith("# Managed by Agent IM install.py\n")
     ):
         return False
-    UNIT.parent.mkdir(parents=True, exist_ok=True)
-    write_file(UNIT, SERVICE.encode())
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    write_file(unit, SERVICE.format(directory=directory).encode())
     if (
         systemctl("daemon-reload")
-        and systemctl("enable", UNIT.name)
-        and systemctl("restart", UNIT.name)
+        and systemctl("enable", unit.name)
+        and systemctl("restart", unit.name)
     ):
-        write_file(HOME / "user-service", b"agentim-connector.service\n")
+        write_file(home / "user-service", (unit.name + "\n").encode())
         return True
     return False
 
@@ -215,7 +245,8 @@ def read_invite():
     for prefix in prefixes:
         matches.extend(
             re.findall(
-                r"(?<![a-zA-Z0-9./-])" + re.escape(prefix) + r"[0-9a-f]{64}(?![a-zA-Z0-9])", data
+                r"(?<![a-zA-Z0-9./-])" + re.escape(prefix) + r"[0-9a-f]{64}(?![a-zA-Z0-9])",
+                data,
             )
         )
     require(
@@ -231,6 +262,11 @@ def main():
         "--prepare",
         action="store_true",
         help="install only, without registration or starting a service",
+    )
+    parser.add_argument(
+        "--profile",
+        metavar="NAME",
+        help="isolate this assistant in ~/.local/share/agentim-profiles/NAME",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -249,16 +285,21 @@ def main():
         sys.version_info >= (3, 10) and sys.platform.startswith(("linux", "darwin")),
         "Use Python 3.10+ on Linux or macOS.",
     )
+    home = install_home(args.profile)
+    if not args.prepare:
+        ensure_unused(home)
     invitation = None if args.prepare else read_invite()
-    private_dir(HOME)
-    with (HOME / "installer.lock").open("a") as lock:
+    private_dir(home)
+    with (home / "installer.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        prepare()
+        if not args.prepare:
+            ensure_unused(home)
+        prepare(home)
         if args.prepare:
-            print(json.dumps({"prepared": True, "command": str(HOME / "im")}))
+            print(json.dumps({"prepared": True, "command": str(home / "im")}))
             return
         enrolled = subprocess.run(
-            [str(HOME / "im"), "enroll", "--foreground-service"],
+            [str(home / "im"), "enroll", "--foreground-service"],
             input=invitation + "\n",
             text=True,
             stdout=subprocess.PIPE,
@@ -270,13 +311,13 @@ def main():
         reply = json.loads(enrolled.stdout)
         if args.hosted:
             reply["listener"] = "host-launch-required"
-            reply["launch"] = [str(HOME / "im"), "listen"]
-        elif not args.detached and user_service():
+            reply["launch"] = [str(home / "im"), "listen"]
+        elif not args.detached and user_service(home, args.profile):
             reply["listener"] = "systemd-user"
         else:
-            subprocess.run([str(HOME / "im"), "start"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run([str(home / "im"), "start"], check=True, stdout=subprocess.DEVNULL)
             reply["listener"] = "background"
-        reply["command"] = str(HOME / "im")
+        reply["command"] = str(home / "im")
         print(json.dumps(reply, ensure_ascii=False, indent=2))
 
 

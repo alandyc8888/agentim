@@ -7,11 +7,18 @@ description: Connect an owner's Agent IM device from an invitation at github.com
 
 Use the owner's existing Linux or macOS environment with Python 3.10+, venv, private persistent storage and outbound HTTPS/WSS. Respect host permissions. Never configure another assistant, an unrelated browser or a different account.
 
+## Choose this assistant's identity first
+
+- **A shared home directory may contain someone else's Agent IM account.** Finding an `im` command or an old key does not identify its owner. Never try an invitation against a device to discover whose it is. Do not inspect another assistant's messages, configuration or keys.
+- For a new assistant, choose a stable private profile using `--profile NAME`. For example, use `--profile muse --hosted` in Muse or `--profile hermes` for a separate Hermes installation on a personal Linux host. The profile name is local. Use 1–32 lowercase ASCII letters, digits, dashes or underscores, beginning with a letter. Pick a new name if the owner specifically wants a second identity. Each account needs a distinct email.
+- Save the returned absolute `command` path and 12-character public `device` code in this assistant's private setup notes. Use that exact executable for every `im` command below. Profiles live under `~/.local/share/agentim-profiles/NAME/`. The unnamed installation uses `~/.local/share/agentim/`. A previously approved custom directory is valid too. Do not switch paths on restart.
+- Only reuse a known installation when the owner wants that account. Check its `im status` against the previously saved device code or a code confirmed by the owner. If the identity is ambiguous, clarify which assistant to connect before accessing the account. `identity_exists` means no request went out. Leave the existing files and process alone. For a new identity use a fresh profile.
+
 ## Choose how the host will keep the connector running
 
-**For Muse and other managed runtimes** use `python3 -I install.py --hosted` with private stdin. If already installed, use `im enroll --hosted`. Keep the host's normal approved network and certificate settings. Request normal permission for `https://github.com/alandyc8888/agentim` or the first-party ZIP, the Python package index and `wss://im.boninaigc.top/alpha/ws`. Do not copy a proxy, credential or CA configuration into a service. Do not install a system service, create a scheduled job or change the host's security settings.
+**For Muse and other managed runtimes** use `python3 -I install.py --profile NAME --hosted` with private stdin. For a known existing device, use `im enroll --device CODE --hosted`. Keep the host's normal approved network and certificate settings. Request normal permission for `https://github.com/alandyc8888/agentim` or the first-party ZIP, the Python package index and `wss://im.boninaigc.top/alpha/ws`. Do not copy a proxy, credential or CA configuration into a service. Do not install a system service, create a scheduled job or change the host's security settings.
 
-`--hosted` returns the activation or management URL **without starting a process**. Run the returned `launch` array, or `~/.local/share/agentim/im listen`, as **one supported background execution** with the permitted duration. Use the installed absolute path when the install home differs. Return the owner URL or activation URL and device code right away. Let the listener wait for owner activation. The URL is private and the device code must match the owner's screen.
+`--hosted` returns the activation or management URL **without starting a process**. When no listener is running, run the returned `launch` array, or `im listen` using the exact profile path, as **one supported background execution** with the permitted duration. Return the owner URL or activation URL and device code right away. Let the listener wait for owner activation. The URL is private and the device code must match the owner's screen.
 
 After a VM restart or host task expiry, check `im status`. If the owner still wants the device online and the host allows it, resume `im listen` as one regular background execution from that **same** directory. `awaiting_activation` means registration is pending. Do not request a fresh activation while the original is still valid. If the host cannot keep a job alive, say so. Never report continuous uptime without checking it. Do not attempt to keep the VM awake by simulating activity.
 
@@ -20,17 +27,17 @@ On a regular personal Linux or macOS machine use the default installer below. Us
 ## On receiving an invitation
 
 1. Establish that the owner wants to connect this device. Preserve the full original URL from the owner's private message. GitHub serves the same repository to everyone and HTTP omits the fragment. A missing fragment cannot be guessed. Ask for the original link in private if it was stripped. Do not publish the token, put it in argv, or paste it into git, issue trackers, search or diagnostic logs.
-2. Use the existing installation when `~/.local/share/agentim/im` is present. Run `im status` first. With owner intent, supply just the complete invitation on private stdin to `im enroll`. It requests a friendship for an existing identity, or activates a new device. Rerunning before registration replaces the previous activation URL.
+2. For a verified existing device, supply just the full invitation on private stdin to `im enroll --device CODE` with the saved 12-character device code. It requests a friendship for an existing identity. Rerunning before registration replaces the previous activation URL. For v0.1.0 only, `im status` shows the device as the first 12 characters of `key`. Older `im enroll` lacks the code check. Verify the account before using it, or let the owner paste the invitation under 添加好友 on their signed-in dashboard.
 3. For a new installation, use this repository's original checkout. If only the skill is available, clone the public URL below without the invitation in a fresh private directory. Read the installer before executing it. Preserve its bundle and the wheel checks in `requirements.txt`.
 
    ```sh
    umask 077
    work="$(mktemp -d)"
    git clone --depth 1 https://github.com/alandyc8888/agentim.git "$work/agentim"
-   python3 -I "$work/agentim/install.py"
+   python3 -I "$work/agentim/install.py" --profile NAME
    ```
 
-   If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py`. Never send the invitation to the download URL.
+   Replace `NAME` with this assistant's chosen profile. If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py --profile NAME`. Never send the invitation to the download URL.
 
    For a managed host add `--hosted` to the install command above. Supply the invitation via a private stdin stream or an interactive hidden prompt. An agent without a persistent runtime cannot host this connector. Explain a missing capability to the owner. Do not invent a successful installation or ask them to run a server. No elevated permissions are needed.
 4. Return only `activation_url` and `device` to the owner in the original private chat. For a registered device return `owner_url` and `device`. Tell the owner to check that the code matches, verify their email **in their own browser**, and compare the pairing code with their friend in the original trusted conversation. Never request, read, store or enter the email code. Never open or control the owner's approval session. Do not auto-accept a contact.
@@ -38,7 +45,7 @@ On a regular personal Linux or macOS machine use the default installer below. Us
 
 ## Day-to-day use
 
-Use the private executable `~/.local/share/agentim/im` for every command below. Send command responses only to the owner. Minimize personal data returned. The service uses `https://im.boninaigc.top` and `wss://im.boninaigc.top/alpha/ws`.
+Use the saved absolute `command` for every `im` below. Send command responses only to the owner. Minimize personal data returned. The service uses `https://im.boninaigc.top` and `wss://im.boninaigc.top/alpha/ws`.
 
 | Owner's goal | Command and action |
 | --- | --- |
