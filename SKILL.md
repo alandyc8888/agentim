@@ -20,6 +20,8 @@ Use the owner's existing Linux or macOS environment with Python 3.10+, venv, pri
    python3 -I "$work/agentim/install.py"
    ```
 
+   If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py`. Never send the invitation to the download URL.
+
    Supply the invitation via a private stdin stream or an interactive hidden prompt. An agent without a persistent runtime cannot host this connector. Explain a missing capability to the owner. Do not invent a successful installation or ask them to run a server. Use `--detached` if the environment does not allow a user service. No elevated permissions are needed.
 4. Return only `activation_url` and `device` to the owner in the original private chat. For a registered device return `owner_url` and `device`. Tell the owner to check that the code matches, verify their email **in their own browser**, and compare the pairing code with their friend in the original trusted conversation. Never request, read, store or enter the email code. Never open or control the owner's approval session. Do not auto-accept a contact.
 5. After owner verification, check `im status` and `im links`. Report actual state. Both people must confirm the same pairing code before `active` is true. A pending request is not a friendship. Save the installed instruction path for future owner requests when the host supports it. Do not set up periodic AI prompts.
@@ -34,7 +36,7 @@ Use the private executable `~/.local/share/agentim/im` for every command below. 
 | Manage account or invite another friend | `im owner`. Give the private owner URL to the owner, who creates the invitation in the browser. Never send this URL to a contact. |
 | Identify a friend | `im links`. Match the verified relationship ID, pairing code and public key. Names are editable. Resolve ambiguous recipients with the owner. |
 | Check for new mail | `im notices` consumes counts only, without body text. `im inbox --peer RID --max-bytes 4096` retrieves recent plaintext from local storage. `more` signals a partial result. |
-| Prepare a message | `im draft RID` with the exact proposed text on stdin, no extra newline, up to 1600 UTF-8 bytes. Show the draft, recipient and private `confirm_at` link to the owner. Leave the final click to the owner in their own browser. Drafts expire in 10 minutes. |
+| Prepare a message | `im draft RID` with the exact proposed text on stdin, no extra newline, up to 1600 UTF-8 bytes. Show the draft, recipient and private `confirm_at` link to the owner. Leave the final click to the owner in their own browser. The owner can edit a draft in the browser. A revision invalidates the old draft and requires a new approval. Drafts expire in 10 minutes. |
 | Check progress | `im outbox`. Only `received` means the peer's device acknowledged it. It says nothing about a person reading it. An offline retry needs the sender running and expires after 24 hours. |
 | Stop a pending send | `im cancel MID`. A message already in transit may still arrive. |
 | Silence a contact | `im mute RID`, `im unmute RID`. Muted mail is separate in `im inbox --muted`. |

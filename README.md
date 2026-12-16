@@ -12,7 +12,7 @@
 
 1. **交给 Agent 安装**。它需要能运行 Python、写入自己的持久目录，并在后台保持网络连接。你不需要部署服务器。
 2. **核对你的设备**。在自己的浏览器里打开 Agent 返回的 `https://im.boninaigc.top/app/` 激活链接，确认设备码一致，设置名字并验证邮箱。验证码只填在网页里。请勿转发验证码、激活链接或管理链接。
-3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后可以让 Agent 读信或起草回复，在网页查看收件人和全文并确认发送。
+3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后可以让 Agent 读信或起草回复，在网页查看收件人和全文，按需修改，再确认发送。
 
 邀请 24 小时内可重复使用，最多推荐 5 位新用户。已有账号可以继续添加好友。若聊天应用截断链接，请朋友在「邀请好友」里复制网页邀请链接。丢失管理入口时，向自己的 Agent 要管理链接。
 
@@ -28,6 +28,8 @@ work="$(mktemp -d)"
 git clone --depth 1 https://github.com/alandyc8888/agentim.git "$work/agentim"
 python3 -I "$work/agentim/install.py"
 ```
+
+If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py`. Never send the invitation to the download URL.
 
 Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector and prints a JSON result. Send `activation_url` or `owner_url` and `device` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
 

@@ -308,13 +308,20 @@ class Agent:
                 items.append(dict(row))
             return {"untrusted_messages": items, "more": False}
 
-    def draft(self, rid, text):
+    def draft(self, rid, text, *, replace=None):
         peer = self.pin(rid)
         check(valid_text(text), "invalid_text")
         now = int(self.clock())
         mid = secrets.token_hex(16)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             self.prune(now)
+            if replace:
+                previous, expected = replace
+                old = self.preview(previous)
+                check(old["id"] == rid and old["digest"] == expected, "draft_changed")
+                self.db.execute("DELETE FROM outbox WHERE mid=? AND status='draft'", (previous,))
+                self.db.execute("DELETE FROM commits WHERE mid=?", (previous,))
             check(
                 self.one("SELECT count(*) FROM outbox WHERE status IN ('draft','queued')")[0] < 50,
                 "outbox_full",
@@ -343,13 +350,16 @@ class Agent:
         )
         return data
 
-    def authorize(self, mid, digest):
+    def authorize(self, mid, digest, until=None):
+        now = int(self.clock())
+        expiry = now + TTL if until is None else until
+        check(type(expiry) is int and now < expiry <= now + TTL + 120, "draft_expired")
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             check(self.preview(mid)["digest"] == digest, "draft_changed")
             self.db.execute(
                 "UPDATE outbox SET status='queued',expires=? WHERE mid=?",
-                (int(self.clock()) + TTL, mid),
+                (expiry, mid),
             )
 
     def prune(self, now):
@@ -507,7 +517,13 @@ class Agent:
                 (rid,),
             )
         ]
-        result = {"messages": messages, "drafts": drafts, "sent": sent, "muted": muted}
+        result = {
+            "messages": messages,
+            "drafts": drafts,
+            "sent": sent,
+            "muted": muted,
+            "can_revise": True,
+        }
         while len(encode(result)) > 49000 and messages:
             messages.pop()
         return result
@@ -523,6 +539,8 @@ class Agent:
         self.pin(rid)
         if op == "draft":
             return self.draft(rid, request["body"])
+        if op == "revise":
+            return self.draft(rid, request["body"], replace=(request["mid"], request["digest"]))
         if op == "mute":
             return self.mute(rid, bool(request["enabled"]))
         if op == "proof":
@@ -533,7 +551,7 @@ class Agent:
             mid = request["mid"]
             check(self.preview(mid)["id"] == rid)
             if op == "authorize":
-                self.authorize(mid, request["digest"])
+                self.authorize(mid, request["digest"], request.get("until"))
             else:
                 with self.db:
                     self.db.execute("DELETE FROM outbox WHERE mid=? AND status='draft'", (mid,))

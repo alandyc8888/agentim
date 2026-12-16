@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
@@ -92,11 +93,26 @@ def prepare():
     version = hashlib.sha256(req.read_bytes()).hexdigest().encode()
     require(not (HOME / ".venv").is_symlink(), "Unexpected venv path.")
     if not python.exists():
-        result = subprocess.run([sys.executable, "-I", "-m", "venv", str(HOME / ".venv")])
-        require(
-            not result.returncode,
-            "Python venv and pip are required. Use a Python installation with venv or uv.",
+        result = subprocess.run(
+            [sys.executable, "-I", "-m", "venv", str(HOME / ".venv")], stdout=sys.stderr
         )
+        if result.returncode and not python.exists() and shutil.which("uv"):
+            subprocess.run(
+                ["uv", "venv", "--python", sys.executable, str(HOME / ".venv")],
+                check=True,
+                stdout=sys.stderr,
+            )
+        require(
+            python.exists(),
+            "Python venv or uv is required. Use a persistent CPython 3.10+ environment.",
+        )
+    prefix = subprocess.check_output(
+        [str(python), "-I", "-c", "import sys;print(sys.prefix)"], text=True
+    ).strip()
+    require(
+        Path(prefix).resolve() == (HOME / ".venv").resolve(),
+        "Refusing to modify a non-isolated Python installation.",
+    )
     if (
         not mark.exists()
         or mark.read_bytes() != version
@@ -105,21 +121,41 @@ def prepare():
             stderr=subprocess.DEVNULL,
         ).returncode
     ):
-        subprocess.run(
-            [
+        have_pip = (
+            subprocess.run(
+                [str(python), "-I", "-m", "pip", "--version"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ).returncode
+            == 0
+        )
+        if have_pip:
+            install = [
                 str(python),
                 "-I",
                 "-m",
                 "pip",
                 "--isolated",
                 "install",
-                "-q",
                 "--disable-pip-version-check",
-                "--only-binary=:all:",
-                "--require-hashes",
-                "-r",
-                str(req),
-            ],
+            ]
+        elif shutil.which("uv"):
+            install = ["uv", "pip", "install", "--python", str(python)]
+        else:
+            # Debian/Ubuntu and minimal agent images sometimes omit ensurepip.
+            install = [
+                sys.executable,
+                "-I",
+                "-m",
+                "pip",
+                "--isolated",
+                "--python",
+                str(python),
+                "install",
+                "--disable-pip-version-check",
+            ]
+        subprocess.run(
+            [*install, "-q", "--only-binary=:all:", "--require-hashes", "-r", str(req)],
             check=True,
             stdout=sys.stderr,
         )
@@ -152,6 +188,8 @@ def systemctl(*args):
 
 def user_service():
     # Only write our own unit in the current user's home when a user manager is available.
+    if Path(pwd.getpwuid(os.getuid()).pw_dir).resolve() != Path.home().resolve():
+        return False
     if not systemctl("show", "--property=Version"):
         return False
     if UNIT.is_symlink() or (
