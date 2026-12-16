@@ -39,7 +39,10 @@ WantedBy=default.target
 LAUNCHER = """#!/bin/sh
 set -eu
 dir=$(CDPATH= cd -P "$(dirname "$0")" && pwd)
-exec "$dir/.venv/bin/python" -I -B "$dir/agent.py" "$@"
+case "${1:-}" in
+  run|listen) exec "$dir/.venv/bin/python" -I -B "$dir/updater.py" "$1" ;;
+  *) exec "$dir/.venv/bin/python" -I -B "$dir/agent.py" "$@" ;;
+esac
 """
 
 
@@ -72,7 +75,7 @@ def write_file(path, data, mode=0o600):
 
 
 def check_bundle():
-    expected = {"agent.py", "requirements.txt", "SKILL.md", "agents/openai.yaml"}
+    expected = {"agent.py", "requirements.txt", "SKILL.md", "agents/openai.yaml", "updater.py"}
     seen = set()
     for entry in (ROOT / "SHA256SUMS").read_text().splitlines():
         sha, name = entry.split("  ", 1)
@@ -113,6 +116,9 @@ def ensure_unused(home):
 
 def prepare(home):
     check_bundle()
+    require(
+        not (home / ".trial").exists(), "Update pending. Resume this profile before installing."
+    )
     python = home / ".venv/bin/python"
     req = ROOT / "requirements.txt"
     mark = home / ".requirements-sha256"
@@ -191,7 +197,7 @@ def prepare(home):
         )
         write_file(mark, version)
     private_dir(home / "agents")
-    for name in ("agent.py", "SKILL.md", "agents/openai.yaml"):
+    for name in ("agent.py", "SKILL.md", "agents/openai.yaml", "updater.py"):
         write_file(home / name, (ROOT / name).read_bytes())
     write_file(home / "im", LAUNCHER.encode(), 0o700)
 
@@ -268,6 +274,11 @@ def main():
         metavar="NAME",
         help="isolate this assistant in ~/.local/share/agentim-profiles/NAME",
     )
+    parser.add_argument(
+        "--no-auto-update",
+        action="store_true",
+        help="disable signed background updates for this profile",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--hosted",
@@ -294,6 +305,8 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not args.prepare:
             ensure_unused(home)
+        if args.no_auto_update:
+            write_file(home / ".updates-off", b"")
         prepare(home)
         if args.prepare:
             print(json.dumps({"prepared": True, "command": str(home / "im")}))

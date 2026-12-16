@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import random
+import runpy
 import re
 import secrets
 import sqlite3
@@ -28,6 +29,27 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
+VERSION = "0.4.0"
+PROTOCOL = 1
+CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest"]
+UPDATER = None
+
+
+def update_info():
+    path = HOME / ".update-state"
+    info = json.loads(path.read_bytes()) if path.exists() else {"state": "current"}
+    if (HOME / ".updates-off").exists():
+        info = {"state": "disabled"}
+    if UPDATER is None:
+        info = {"state": "manual"}
+    return dict(
+        version=VERSION,
+        protocol=PROTOCOL,
+        capabilities=CAPABILITIES + (["signed_updates_v1"] if UPDATER else []),
+        **info,
+    )
+
+
 NETWORK = (OSError, TimeoutError, WebSocketException)
 TTL = 86400
 REPO = "https://github.com/alandyc8888/agentim"
@@ -215,6 +237,8 @@ class Agent:
         self.listener = None
         self.pending = {}
         self.managed = base.startswith("https://")
+        self.version_reported = False
+        self.restart_for_update = False
         self.recent_commands = {}
         self.refresh = False
 
@@ -322,7 +346,7 @@ class Agent:
             )
 
     async def links(self):
-        response = await self.rpc("links")
+        response = await self.rpc("links", **({"client": update_info()} if self.listener else {}))
         self.managed = self.managed or bool(response.get("managed"))
         links = response["links"]
         current = {row["id"]: row for row in links}
@@ -346,6 +370,16 @@ class Agent:
             row["code"] = code(row["id"], self.me, row["peer"])
             row["muted"] = bool(self.one("SELECT 1 FROM muted WHERE id=?", row["id"]))
             row["pinned"] = bool(self.one("SELECT 1 FROM pins WHERE id=?", row["id"]))
+        if self.listener and UPDATER:
+            if not self.version_reported:
+                UPDATER["atomic"](HOME / ".running-version", VERSION.encode())
+                self.version_reported = True
+            if (HOME / ".trial").exists():
+                if not (HOME / ".healthy").exists():
+                    UPDATER["atomic"](HOME / ".healthy", VERSION.encode())
+            elif response.get("update") and not (HOME / ".updates-off").exists():
+                if await asyncio.to_thread(UPDATER["stage"], HOME, response["update"], self.me):
+                    self.restart_for_update = True
         return links
 
     async def accept(self, rid, matched):
@@ -501,7 +535,12 @@ class Agent:
             body=draft["body"],
         )
         if not owner.get("chat_confirmation"):
-            return dict(**data, confirmation="web", confirm_at=self.owner_link(owner["login"]))
+            return dict(
+                **data,
+                next_action="Give the private review link to the owner. Never approve it yourself.",
+                confirmation="web",
+                confirm_at=self.owner_link(owner["login"]),
+            )
         # Only fresh CLI drafts get a chat preview. The owner browser and old
         # drafts remain usable independently, including while this option is off.
         preview = await self.rpc("chat_prepare", **self.approval_fields(draft))
@@ -511,7 +550,11 @@ class Agent:
             self.db.execute(
                 "INSERT INTO chat_previews VALUES(?,?,?)", (mid, draft["digest"], preview["ticket"])
             )
-        data.update(confirmation="owner_chat", recipient=preview["recipient"])
+        data.update(
+            next_action="Show recipient, account code and full body in private. Wait for a separate owner reply 确认发送 before submitting this MID once.",
+            confirmation="owner_chat",
+            recipient=preview["recipient"],
+        )
         return data
 
     async def send_approved(self, mid, owner_confirmed):
@@ -801,7 +844,7 @@ class Agent:
 
     async def session(self):
         async with self.conn() as ws:
-            info = await self.auth(ws, "listen")
+            info = await self.auth(ws, "listen", client=update_info())
             self.managed = self.managed or bool(info.get("managed"))
             self.listener = ws
             task = asyncio.create_task(self.listen(ws))
@@ -811,6 +854,8 @@ class Agent:
                     if self.refresh or time.monotonic() >= refresh:
                         self.refresh = False
                         await self.links()
+                        if self.restart_for_update:
+                            return
                         with self.db:
                             self.db.execute("UPDATE runtime SET seen=?", (int(self.clock()),))
                         refresh = time.monotonic() + 20
@@ -852,6 +897,8 @@ class Agent:
                 finally:
                     with self.db:
                         self.db.execute("UPDATE runtime SET seen=0")
+                if self.restart_for_update and self.running():
+                    raise SystemExit(75)
                 if time.monotonic() - start > 90:
                     delay = 2
                 for _ in range(int(random.uniform(delay * 0.7, delay))):
@@ -926,13 +973,24 @@ async def main(a, args):
                 except (OSError, TimeoutError, subprocess.TimeoutExpired):
                     pass
             subprocess.Popen(
-                [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "run"],
+                [str(HOME / "im"), "run"]
+                if (HOME / "updater.py").is_file() and (HOME / "im").is_file()
+                else [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "run"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
         return {"key": a.me, "requested": op, **response}
+    if op == "updates":
+        flag = HOME / ".updates-off"
+        if args.choice == "off":
+            flag.touch(mode=0o600)
+        elif args.choice == "on":
+            flag.unlink(missing_ok=True)
+        return dict(
+            enabled=not flag.exists(), installed=(HOME / "updater.py").is_file(), version=VERSION
+        )
     if op == "status":
         row = a.one("SELECT * FROM runtime")
         device_key = installation_key()
@@ -941,7 +999,18 @@ async def main(a, args):
             device=a.me[:12],
             account_code=a.me[:12],
             device_id=installation_id(device_key)[:16] if device_key else None,
-            client_version="0.3.0",
+            client_version=VERSION,
+            running_version=(HOME / ".running-version").read_text()
+            if row["run"]
+            and row["seen"] > time.time() - 50
+            and (HOME / ".running-version").is_file()
+            else None,
+            protocol=PROTOCOL,
+            updates_enabled=(HOME / "updater.py").is_file()
+            and not (HOME / ".updates-off").exists(),
+            update_status=json.loads((HOME / ".update-state").read_bytes())
+            if (HOME / ".update-state").exists()
+            else None,
             recent=bool(row["run"] and row["seen"] > time.time() - 50),
             last_sync=row["seen"],
             awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
@@ -1014,6 +1083,7 @@ if __name__ == "__main__":
     )
     inbox.add_argument("--max-bytes", type=int, default=160000)
     sub.add_parser("notices")
+    sub.add_parser("updates").add_argument("choice", nargs="?", choices=["on", "off"])
     if not BASE.startswith("https://"):
         sub.add_parser("setup").add_argument("--verify", action="store_true")
         sub.add_parser("request-code")
@@ -1064,6 +1134,8 @@ if __name__ == "__main__":
             HOME.stat().st_uid == os.getuid() and HOME.stat().st_mode & 0o077 == 0,
             "use_installer_or_private_directory_0700",
         )
+        if args.command in ("run", "listen") and os.environ.get("AGENTIM_SUPERVISED") == "1":
+            UPDATER = runpy.run_path(str(HOME / "updater.py"))
         agent = Agent(
             HOME, enrolling=args.command == "enroll", device=getattr(args, "device", None)
         )
