@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -53,6 +53,16 @@ def skill_info(home):
     except OSError:
         return {"skill_file": None, "skill_sha256": None}
     return {"skill_file": path.name, "skill_sha256": digest}
+
+
+def disabled_via(home):
+    try:
+        with (home / ".updates-off").open("rb") as f:
+            return {b"installer": "installer", b"updates_off": "updates_off"}.get(
+                f.read(32), "unknown"
+            )
+    except FileNotFoundError:
+        return None
 
 
 def update_info():
@@ -264,6 +274,7 @@ def managed_unit(home):
 
 class Agent:
     def __init__(self, home, base=BASE, clock=time.time, *, enrolling=False, device=None):
+        self.home = home
         self.base, self.clock = base, clock
         self.url = base.replace("http", "ws", 1) + "/alpha/ws"
         self.key = identity(home, enrolling=enrolling, device=device)
@@ -505,7 +516,42 @@ class Agent:
                 next_action="Notify the owner in this private chat now. Use im pair-preview RID for the specific request. Never auto-accept.",
             )
 
+    def pair_watch_status(self):
+        # A kernel-held lock disappears on exit, including a host killing the task.
+        running = False
+        try:
+            with (self.home / ".incoming-watcher.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except FileNotFoundError:
+            pass
+        except BlockingIOError:
+            running = True
+        pending = self.one(
+            "SELECT COUNT(*) FROM pending_pairs WHERE incoming=1 AND expires>?", int(self.clock())
+        )[0]
+        return dict(
+            running=running,
+            pending=pending,
+            callback_verified=False,
+            command=[str(self.home / "im"), "wait-pair", "incoming", "--timeout", "0"],
+            next_action=(
+                "Verify the private host completion callback; do not duplicate the waiter."
+                if running
+                else "Check for a legacy task, then start one private host task with completion notification unless opted out. Hermes: terminal background=true, notify=true or legacy notify_on_complete=true. Re-arm after every event. If unsupported tell the owner."
+            ),
+        )
+
     async def wait_pair(self, incoming, timeout, since):
+        if not incoming:
+            return await self._wait_pair(False, timeout, since)
+        with (self.home / ".incoming-watcher.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Denied("incoming_watcher_already_running") from None
+            return await self._wait_pair(True, timeout, since)
+
+    async def _wait_pair(self, incoming, timeout, since):
         check(
             (0 < timeout <= TTL or (incoming and timeout == 0)) and 0 <= since < 2**62,
             "invalid_wait_timeout",
@@ -1305,11 +1351,14 @@ async def main(a, args):
     if op == "updates":
         flag = HOME / ".updates-off"
         if args.choice == "off":
-            flag.touch(mode=0o600)
+            if not flag.exists():
+                with flag.open("xb") as out:
+                    out.write(b"updates_off")
         elif args.choice == "on":
             flag.unlink(missing_ok=True)
         return dict(
             enabled=not flag.exists(),
+            disabled_via=disabled_via(HOME),
             installed=(HOME / "updater.py").is_file(),
             version=VERSION,
             **skill_info(HOME),
@@ -1323,6 +1372,8 @@ async def main(a, args):
             account_code=a.me[:12],
             device_id=installation_id(device_key)[:16] if device_key else None,
             client_version=VERSION,
+            incoming_watcher=a.pair_watch_status(),
+            updates_disabled_via=disabled_via(HOME),
             pair_alerts="If no watcher is running, start one background im wait-pair incoming --timeout 0 with private completion callbacks when supported. Respect owner opt-out.",
             **skill_info(HOME),
             running_version=(HOME / ".running-version").read_text()
@@ -1354,6 +1405,7 @@ async def main(a, args):
         return {
             "private_link": link,
             "issued": result["expires"] - TTL,
+            "incoming_watcher": a.pair_watch_status(),
             "next_action": "Give share_text to the owner now. Keep one private background im wait-pair incoming --timeout 0 if supported. On pair_pending notify and re-arm. Never approve automatically.",
             "share_text": intro + "\n" + link,
             "remaining": result["remaining"],
