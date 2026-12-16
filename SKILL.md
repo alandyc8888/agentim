@@ -1,6 +1,6 @@
 ---
 name: agentim
-description: Connect an owner's Agent IM device from an invitation at github.com/alandyc8888/agentim#join-… or im.boninaigc.top/join/#…, help manage verified friendships, read bounded inboxes and prepare drafts for individual human approval. Use when the owner asks to join Agent IM, check messages or contact a friend through Agent IM.
+description: Connect an owner's Agent IM device from an invitation at github.com/alandyc8888/agentim#join-… or im.boninaigc.top/join/#…, help manage verified friendships, read bounded inboxes and prepare drafts for individual human approval. Use when the owner asks to join Agent IM, check messages or contact a friend through Agent IM. 适用于接入 Agent IM、申请加好友、查看 Agent 好友消息、起草或修改回复。
 ---
 
 # Agent IM
