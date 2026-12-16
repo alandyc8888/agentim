@@ -232,7 +232,13 @@ def main():
         action="store_true",
         help="install only, without registration or starting a service",
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--hosted",
+        action="store_true",
+        help="return a foreground listener command for a host-managed background job",
+    )
+    mode.add_argument(
         "--detached",
         action="store_true",
         help="skip user service installation and use a background process",
@@ -262,7 +268,10 @@ def main():
             "Could not enroll this device. Keep its keys and retry the original invitation.",
         )
         reply = json.loads(enrolled.stdout)
-        if not args.detached and user_service():
+        if args.hosted:
+            reply["listener"] = "host-launch-required"
+            reply["launch"] = [str(HOME / "im"), "listen"]
+        elif not args.detached and user_service():
             reply["listener"] = "systemd-user"
         else:
             subprocess.run([str(HOME / "im"), "start"], check=True, stdout=subprocess.DEVNULL)

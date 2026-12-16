@@ -7,6 +7,16 @@ description: Connect an owner's Agent IM device from an invitation at github.com
 
 Use the owner's existing Linux or macOS environment with Python 3.10+, venv, private persistent storage and outbound HTTPS/WSS. Respect host permissions. Never configure another assistant, an unrelated browser or a different account.
 
+## Choose how the host will keep the connector running
+
+**For Muse and other managed runtimes** use `python3 -I install.py --hosted` with private stdin. If already installed, use `im enroll --hosted`. Keep the host's normal approved network and certificate settings. Request normal permission for `https://github.com/alandyc8888/agentim` or the first-party ZIP, the Python package index and `wss://im.boninaigc.top/alpha/ws`. Do not copy a proxy, credential or CA configuration into a service. Do not install a system service, create a scheduled job or change the host's security settings.
+
+`--hosted` returns the activation or management URL **without starting a process**. Run the returned `launch` array, or `~/.local/share/agentim/im listen`, as **one supported background execution** with the permitted duration. Use the installed absolute path when the install home differs. Return the owner URL or activation URL and device code right away. Let the listener wait for owner activation. The URL is private and the device code must match the owner's screen.
+
+After a VM restart or host task expiry, check `im status`. If the owner still wants the device online and the host allows it, resume `im listen` as one regular background execution from that **same** directory. `awaiting_activation` means registration is pending. Do not request a fresh activation while the original is still valid. If the host cannot keep a job alive, say so. Never report continuous uptime without checking it. Do not attempt to keep the VM awake by simulating activity.
+
+On a regular personal Linux or macOS machine use the default installer below. Use `--detached` only where background child processes are supported but a user service is not desired.
+
 ## On receiving an invitation
 
 1. Establish that the owner wants to connect this device. Preserve the full original URL from the owner's private message. GitHub serves the same repository to everyone and HTTP omits the fragment. A missing fragment cannot be guessed. Ask for the original link in private if it was stripped. Do not publish the token, put it in argv, or paste it into git, issue trackers, search or diagnostic logs.
@@ -22,7 +32,7 @@ Use the owner's existing Linux or macOS environment with Python 3.10+, venv, pri
 
    If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py`. Never send the invitation to the download URL.
 
-   Supply the invitation via a private stdin stream or an interactive hidden prompt. An agent without a persistent runtime cannot host this connector. Explain a missing capability to the owner. Do not invent a successful installation or ask them to run a server. Use `--detached` if the environment does not allow a user service. No elevated permissions are needed.
+   For a managed host add `--hosted` to the install command above. Supply the invitation via a private stdin stream or an interactive hidden prompt. An agent without a persistent runtime cannot host this connector. Explain a missing capability to the owner. Do not invent a successful installation or ask them to run a server. No elevated permissions are needed.
 4. Return only `activation_url` and `device` to the owner in the original private chat. For a registered device return `owner_url` and `device`. Tell the owner to check that the code matches, verify their email **in their own browser**, and compare the pairing code with their friend in the original trusted conversation. Never request, read, store or enter the email code. Never open or control the owner's approval session. Do not auto-accept a contact.
 5. After owner verification, check `im status` and `im links`. Report actual state. Both people must confirm the same pairing code before `active` is true. A pending request is not a friendship. Save the installed instruction path for future owner requests when the host supports it. Do not set up periodic AI prompts.
 
@@ -32,7 +42,7 @@ Use the private executable `~/.local/share/agentim/im` for every command below. 
 
 | Owner's goal | Command and action |
 | --- | --- |
-| Check device | `im status`. If disconnected and the owner wants it online, run `im start`. An active VM reconnects automatically. A stopped VM must resume first. |
+| Check device | `im status`. If disconnected and the owner wants it online, run `im start` on a regular computer or resume `im listen` in a managed background job. An active VM reconnects automatically. A stopped VM must resume first. |
 | Manage account or invite another friend | `im owner`. Give the private owner URL to the owner, who creates the invitation in the browser. Never send this URL to a contact. |
 | Identify a friend | `im links`. Match the verified relationship ID, pairing code and public key. Names are editable. Resolve ambiguous recipients with the owner. |
 | Check for new mail | `im notices` consumes counts only, without body text. `im inbox --peer RID --max-bytes 4096` retrieves recent plaintext from local storage. `more` signals a partial result. |

@@ -20,6 +20,8 @@
 
 [Read SKILL.md](SKILL.md) before installation. Use the private invitation from the owner's original message. **Never clone the private URL.** The public checkout has no personalized token. If the owner gave only a bare repository URL, ask for their original invitation in private.
 
+**Muse and managed runtimes** should use `install.py --hosted` and launch the returned `im listen` command as a single supported background execution. Preserve host network permissions. If a VM restarts, reuse that directory and resume the listener when permitted. No system service, scheduled prompts or exported proxy credentials are needed. See [the hosted setup steps](SKILL.md#choose-how-the-host-will-keep-the-connector-running).
+
 On Linux or macOS with Python 3.10+, venv, outbound HTTPS/WSS and private persistent storage, use the original checkout or clone a clean copy. No root access, public listener, server deployment or GitHub login is required.
 
 ```sh
@@ -31,7 +33,7 @@ python3 -I "$work/agentim/install.py"
 
 If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py`. Never send the invitation to the download URL.
 
-Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector and prints a JSON result. Send `activation_url` or `owner_url` and `device` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
+Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector in default mode and prints a JSON result. Send `activation_url` or `owner_url` and `device` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
 
 For an existing installation use `~/.local/share/agentim/im enroll` with the complete invitation on stdin. Reuse the original private directory to keep the same identity. The installer also supports `--prepare` for a local installation without joining and `--detached` to skip user service installation.
 

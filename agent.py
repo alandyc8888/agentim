@@ -675,7 +675,10 @@ def confirm(action, preview):
 
 async def main(a, args):
     op, rid = args.command, getattr(args, "id", None)
-    if op == "run":
+    if op in ("run", "listen"):
+        if op == "listen":
+            with a.db:
+                a.db.execute("UPDATE runtime SET run=1")
         return await a.run()
     response = {}
     if op == "owner":
@@ -813,9 +816,12 @@ if __name__ == "__main__":
     report.add_argument("mid")
     for entry in ("enroll", "start"):
         sub.add_parser(entry).add_argument(
-            "--foreground-service", action="store_true", help=argparse.SUPPRESS
+            "--foreground-service",
+            "--hosted",
+            action="store_true",
+            help="let the host launch im listen in one background job",
         )
-    for name in "owner stop status links revoke run outbox referrals".split():
+    for name in "owner stop status links revoke run listen outbox referrals".split():
         sub.add_parser(name)
     for name in "reject block mute unmute draft cancel".split():
         sub.add_parser(name).add_argument("id")
