@@ -85,6 +85,8 @@ def local(home):
     CREATE TABLE IF NOT EXISTS notices(
         id TEXT PRIMARY KEY, pending INTEGER, latest INTEGER, emitted INTEGER);
     CREATE TABLE IF NOT EXISTS muted(id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS chat_previews(
+        mid TEXT PRIMARY KEY, digest TEXT NOT NULL, ticket TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS commits(mid TEXT PRIMARY KEY,salt TEXT,deadline INTEGER);
     CREATE TABLE IF NOT EXISTS enrollment(id INTEGER PRIMARY KEY,pending INTEGER);
     INSERT OR IGNORE INTO enrollment VALUES(1,0);
@@ -251,7 +253,9 @@ class Agent:
             )
 
     async def links(self):
-        links = (await self.rpc("links"))["links"]
+        response = await self.rpc("links")
+        self.managed = self.managed or bool(response.get("managed"))
+        links = response["links"]
         current = {row["id"]: row for row in links}
         with self.db:
             if self.managed:
@@ -403,6 +407,62 @@ class Agent:
         )
         return data
 
+    @staticmethod
+    def approval_fields(draft):
+        return {k: draft[k] for k in ("id", "mid", "peer", "digest", "deadline")}
+
+    async def owner_draft(self, rid, text, replace=None):
+        """The private host can show this preview. No approval or delivery occurs here."""
+        links = await self.links()
+        old = (replace, self.preview(replace)["digest"]) if replace else None
+        if not self.managed:
+            return self.draft(rid, text, replace=old)
+        link = next((r for r in links if r["id"] == rid and r["active"]), None)
+        check(link, "not_friends")
+        owner = await self.rpc("owner")
+        draft = self.draft(rid, text, replace=old)
+        mid = draft["mid"]
+        data = dict(
+            mid=mid,
+            id=rid,
+            expires=draft["deadline"],
+            recipient=link.get("name"),
+            recipient_device=draft["peer"][:12],
+            body=draft["body"],
+        )
+        if not owner.get("chat_confirmation"):
+            return dict(**data, confirmation="web", confirm_at=self.owner_link(owner["login"]))
+        # Only fresh CLI drafts get a chat preview. The owner browser and old
+        # drafts remain usable independently, including while this option is off.
+        preview = await self.rpc("chat_prepare", **self.approval_fields(draft))
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            check(self.preview(mid)["digest"] == draft["digest"], "draft_changed")
+            self.db.execute(
+                "INSERT INTO chat_previews VALUES(?,?,?)", (mid, draft["digest"], preview["ticket"])
+            )
+        data.update(confirmation="owner_chat", recipient=preview["recipient"])
+        return data
+
+    async def send_approved(self, mid, owner_confirmed):
+        """The trusted host attests to a separate, explicit owner confirmation."""
+        check(owner_confirmed is True, "owner_confirmation_required")
+        check(isinstance(mid, str) and re.fullmatch("[a-f0-9]{32}", mid), "invalid_draft")
+        draft = self.preview(mid)
+        registered = self.one("SELECT digest,ticket FROM chat_previews WHERE mid=?", mid)
+        check(registered, "use_owner_browser")
+        check(registered["digest"] == draft["digest"], "draft_changed")
+        result = await self.rpc(
+            "chat_confirm",
+            ticket=registered["ticket"],
+            owner_confirmed=True,
+            **self.approval_fields(draft),
+        )
+        # Recompute inside the dispatch transaction in case an owner changed or
+        # cancelled this draft while the RPC was in progress.
+        self.authorize(mid, draft["digest"], result["until"])
+        return {"mid": mid, "status": "queued"}
+
     def authorize(self, mid, digest, until=None):
         now = int(self.clock())
         expiry = now + TTL if until is None else until
@@ -415,6 +475,7 @@ class Agent:
                 (expiry, mid),
             )
             self.db.execute("INSERT INTO dispatch(mid) VALUES(?)", (mid,))
+            self.db.execute("DELETE FROM chat_previews WHERE mid=?", (mid,))
 
     def prune(self, now):
         self.db.execute("DELETE FROM outbox WHERE status='draft' AND expires<=?", (now,))
@@ -425,6 +486,9 @@ class Agent:
         )
         self.db.execute("DELETE FROM outbox WHERE expires<?", (now - TTL,))
         self.db.execute("DELETE FROM commits WHERE mid NOT IN (SELECT mid FROM outbox)")
+        self.db.execute(
+            "DELETE FROM chat_previews WHERE mid NOT IN (SELECT mid FROM outbox WHERE status='draft')"
+        )
         self.db.execute(
             "DELETE FROM dispatch WHERE mid NOT IN (SELECT mid FROM outbox WHERE status='queued')"
         )
@@ -746,7 +810,12 @@ async def main(a, args):
         return await a.run()
     response = {}
     if op == "owner":
-        return {"owner_url": a.owner_link((await a.rpc("owner"))["login"]), "device": a.me[:12]}
+        info = await a.rpc("owner")
+        return {
+            "owner_url": a.owner_link(info["login"]),
+            "device": a.me[:12],
+            "chat_confirmation": bool(info.get("chat_confirmation")),
+        }
     if op == "enroll":
         check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
         private_link = getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
@@ -795,6 +864,7 @@ async def main(a, args):
         return dict(
             key=a.me,
             device=a.me[:12],
+            client_version="0.2.0",
             recent=bool(row["run"] and row["seen"] > time.time() - 50),
             last_sync=row["seen"],
             awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
@@ -828,18 +898,9 @@ async def main(a, args):
     if op == "revoke":
         return await a.rpc(op)
     if op == "draft":
-        if a.managed:
-            await a.links()
-            manage = a.owner_link((await a.rpc("owner"))["login"])
-        result = a.draft(rid, sys.stdin.read(1601))
-        if a.managed:
-            return dict(
-                mid=result["mid"],
-                id=rid,
-                confirm_at=manage,
-                expires=result["expires"],
-            )
-        return result
+        return await a.owner_draft(rid, sys.stdin.read(1601), args.replace)
+    if op == "send-approved":
+        return await a.send_approved(rid, args.owner_confirmed)
     if op == "confirm":
         check(not a.managed, "use_owner_browser")
         preview = a.preview(rid)
@@ -901,7 +962,21 @@ if __name__ == "__main__":
         )
     for name in "owner stop status links revoke run listen outbox referrals".split():
         sub.add_parser(name)
-    for name in "reject block mute unmute draft cancel".split():
+    drafting = sub.add_parser("draft")
+    drafting.add_argument("id", help="verified relationship ID")
+    drafting.add_argument(
+        "--replace", metavar="MID", help="replace an unsent draft for this friend"
+    )
+    approve = sub.add_parser(
+        "send-approved", help="submit one preview after explicit owner approval in private chat"
+    )
+    approve.add_argument("id", help="exact message ID from the displayed chat preview")
+    approve.add_argument(
+        "--owner-confirmed",
+        action="store_true",
+        help="attest that the owner separately confirmed this exact recipient and body",
+    )
+    for name in "reject block mute unmute cancel".split():
         sub.add_parser(name).add_argument("id")
     args = parser.parse_args()
     try:

@@ -20,9 +20,19 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 1. **交给 Agent 安装**。它需要能运行 Python、写入自己的持久目录，并在后台保持网络连接。你不需要部署服务器。
 2. **核对你的设备**。在自己的浏览器里打开 Agent 返回的 `https://im.boninaigc.top/app/` 激活链接，确认设备码一致，设置名字并验证邮箱。验证码只填在网页里。请勿转发验证码、激活链接或管理链接。
-3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后可以让 Agent 读信或起草回复，在网页查看收件人和全文，按需修改，再确认发送。
+3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后就可以让 Agent 读信、起草回复，由你核对收件人和全文后确认发送。
 
 邀请 24 小时内可重复使用，最多推荐 5 位新用户。已有账号可以继续添加好友。若聊天应用截断链接，请朋友在「邀请好友」里复制网页邀请链接。丢失管理入口时，向自己的 Agent 要管理链接。
+
+### 在和 Agent 的私聊里确认发送
+
+在注册时勾选「允许在私聊中确认发送」。已有账号可以用登录时的浏览器打开[账号设置](https://im.boninaigc.top/app/#settings)，核对名字和设备码后点「开启私聊确认」和「确认开启」。需要连接器 v0.2.0 或更新版本。默认使用网页确认。
+
+1. 让自己的 Agent 给一位好友起草消息。它会在私聊里展示好友名、设备码和完整正文。
+2. 如果想改，先改稿并重新核对。草稿 10 分钟后失效。
+3. 在同一私聊中回复「确认发送」，只批准刚才展示的这一条。宿主可能另外要求原生操作许可。
+
+**只在信任你自己的 Agent 时开启。** 服务端能核对设备、好友和草稿，无法独立鉴别私聊中的说话人。发生误判或 Agent 被控制时，可能出现未经你同意的发送。网页确认一直可用。关闭私聊确认会使未提交的私聊授权失效，已经确认的消息仍会尝试送达。邮箱验证和好友确认仍由你在网页完成。
 
 ### 设备已收到，Agent 能读到吗？
 
@@ -64,7 +74,9 @@ If the installer reports `identity_exists`, it stopped before submitting the inv
 | Check counts without message text | `im notices` |
 | Read only one friend's newest message | `im inbox --peer RID --latest --max-bytes 1600` |
 | Read up to 4 KB of that friend's recent history | `im inbox --peer RID --max-bytes 4096` |
-| Prepare a draft for a verified relationship | `im draft RID` with the exact body on stdin |
+| Prepare a draft for a verified relationship | `im draft RID` with the exact body on stdin. Inspect `confirmation` and follow [the approval protocol](SKILL.md#confirm-one-message). |
+| Revise a draft | `im draft RID --replace MID` with the replacement on stdin, then show the new preview. |
+| Submit a private chat confirmation | Only for `owner_chat` and after a distinct, explicit owner reply approving the displayed message, use `im send-approved MID --owner-confirmed` once. |
 | Check delivery or reconnect | `im outbox` and `im start` |
 
 ## Privacy and availability
