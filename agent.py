@@ -29,10 +29,19 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 PROTOCOL = 1
 CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest"]
 UPDATER = None
+
+
+def skill_info(home):
+    path = home / "SKILL.md"
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return {"skill_file": None, "skill_sha256": None}
+    return {"skill_file": path.name, "skill_sha256": digest}
 
 
 def update_info():
@@ -989,7 +998,10 @@ async def main(a, args):
         elif args.choice == "on":
             flag.unlink(missing_ok=True)
         return dict(
-            enabled=not flag.exists(), installed=(HOME / "updater.py").is_file(), version=VERSION
+            enabled=not flag.exists(),
+            installed=(HOME / "updater.py").is_file(),
+            version=VERSION,
+            **skill_info(HOME),
         )
     if op == "status":
         row = a.one("SELECT * FROM runtime")
@@ -1000,6 +1012,7 @@ async def main(a, args):
             account_code=a.me[:12],
             device_id=installation_id(device_key)[:16] if device_key else None,
             client_version=VERSION,
+            **skill_info(HOME),
             running_version=(HOME / ".running-version").read_text()
             if row["run"]
             and row["seen"] > time.time() - 50
