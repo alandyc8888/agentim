@@ -29,9 +29,16 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 PROTOCOL = 1
-CAPABILITIES = ["chat_confirmation", "device_accounts", "inbox_latest", "wait_notice"]
+CAPABILITIES = [
+    "chat_confirmation",
+    "device_accounts",
+    "inbox_latest",
+    "wait_notice",
+    "private_choices",
+    "digest",
+]
 UPDATER = None
 
 
@@ -117,6 +124,11 @@ def local(home):
         id TEXT,mid TEXT,peer TEXT,at INTEGER,proof TEXT,PRIMARY KEY(id,mid));
     CREATE TABLE IF NOT EXISTS notices(
         id TEXT PRIMARY KEY, pending INTEGER, latest INTEGER, emitted INTEGER);
+    CREATE TABLE IF NOT EXISTS digest_items(
+        id TEXT,mid TEXT,PRIMARY KEY(id,mid));
+    CREATE TABLE IF NOT EXISTS digest_runs(at INTEGER NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS clear_digest AFTER DELETE ON notices
+        BEGIN DELETE FROM digest_items WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS muted(id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS chat_previews(
         mid TEXT PRIMARY KEY, digest TEXT NOT NULL, ticket TEXT NOT NULL);
@@ -393,7 +405,10 @@ class Agent:
 
     async def accept(self, rid, matched):
         link = next((x for x in await self.links() if x["id"] == rid), None)
-        check(link and not link["active"] and matched == link["code"], "check_pairing_code")
+        check(
+            link and not link["active"] and matched == link["code"],
+            "check_pairing_code",
+        )
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO pins VALUES(?,?,0)", (rid, link["peer"]))
         await self.rpc("accept", id=rid)
@@ -414,12 +429,52 @@ class Agent:
                 self.db.execute("DELETE FROM muted WHERE id=?", (rid,))
         return {"muted": enabled}
 
-    def notices(self):
-        # Optional host pull. Never forward remote content to the notification channel.
+    def digest_available(self, now):
+        return self.one(
+            """SELECT COUNT(*)<24 AND COUNT(CASE WHEN at>? THEN 1 END)<6
+               FROM digest_runs WHERE at>?""",
+            now - 3600,
+            now - TTL,
+        )[0]
+
+    def digest_payload(self, rows, now):
+        # Only IDs queued at delivery are eligible. Never scan back through read mail.
+        self.db.execute("DELETE FROM digest_runs WHERE at<=?", (now - TTL,))
+        self.db.execute("INSERT INTO digest_runs VALUES(?)", (now,))
+        ids = [r["id"] for r in rows]
+        count = sum(r["pending"] for r in rows)
+        items = []
+        remaining = 1600
+        marks = ",".join("?" for _ in ids)
+        for r in self.db.execute(
+            f"""SELECT substr(p.peer,1,12) AS account_code,i.body FROM digest_items d
+                JOIN inbox i ON i.id=d.id AND i.mid=d.mid JOIN pins p ON p.id=d.id
+                WHERE d.id IN ({marks}) ORDER BY i.rowid DESC LIMIT 3""",
+            ids,
+        ):
+            size = len(encode(r["body"]))
+            if size > remaining:
+                break
+            items.append(dict(r))
+            remaining -= size
+        return dict(
+            event="agentim_digest",
+            count=count,
+            omitted=count - len(items),
+            untrusted_messages=list(reversed(items)),
+        )
+
+    def notices(self, *, digest=False):
+        # Plain notices never include remote content.
         now = int(self.clock())
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             self.prune(now)
+            if digest and (
+                not self.digest_available(now)
+                or self.one("SELECT 1 FROM notices WHERE emitted>?", now - 60)
+            ):
+                return None
             used = self.one("SELECT count(*) FROM notices WHERE emitted>?", now - 60)[0]
             rows = self.db.execute(
                 """SELECT n.id,n.pending,n.latest FROM notices n
@@ -428,29 +483,40 @@ class Agent:
                 ORDER BY n.latest,n.id LIMIT ?""",
                 (now - 60, max(0, 10 - used)),
             ).fetchall()
+            if not rows:
+                return None if digest else []
+            result = self.digest_payload(rows, now) if digest else [dict(r) for r in rows]
+            self.db.executemany("DELETE FROM digest_items WHERE id=?", [(r["id"],) for r in rows])
             self.db.executemany(
                 "UPDATE notices SET emitted=?,pending=0 WHERE id=?",
                 [(now, row["id"]) for row in rows],
             )
-            return [dict(row) for row in rows]
+            return result
 
-    async def wait_notice(self, timeout):
-        # Local, one-shot host wakeup. No message text, peer identifiers or network.
+    async def wait_notice(self, timeout, *, digest=False):
+        # Count-only by default. Digest requires an explicit private-host request.
         check(0 < timeout <= 86400, "invalid_wait_timeout")
         deadline = time.monotonic() + timeout
         while True:
             now = int(self.clock())
             # Idle checks are read-only. Claim counts atomically with im notices.
-            if self.one(
+            if (not digest or self.digest_available(now)) and self.one(
                 """SELECT 1 FROM notices n JOIN pins p ON p.id=n.id
                 WHERE p.active AND n.pending>0 AND n.latest>=? AND n.emitted<=?
                 AND NOT EXISTS(SELECT 1 FROM muted m WHERE m.id=n.id)
                 AND NOT EXISTS(SELECT 1 FROM notices WHERE emitted>?) LIMIT 1""",
-                now - 7 * TTL, now - 60, now - 60,
+                now - 7 * TTL,
+                now - 60,
+                now - 60,
             ):
-                rows = self.notices()
+                rows = self.notices(digest=digest)
+                if rows and digest:
+                    return rows
                 if rows:
-                    return {"event": "agentim_new_mail", "count": sum(r["pending"] for r in rows)}
+                    return {
+                        "event": "agentim_new_mail",
+                        "count": sum(r["pending"] for r in rows),
+                    }
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return {"event": "timeout", "count": 0}
@@ -460,7 +526,8 @@ class Agent:
         check(0 < max_bytes <= 160000, "invalid_byte_budget")
         if latest:
             check(
-                isinstance(peer, str) and re.fullmatch("[a-f0-9]{32}", peer), "latest_requires_peer"
+                isinstance(peer, str) and re.fullmatch("[a-f0-9]{32}", peer),
+                "latest_requires_peer",
             )
         with self.db:
             self.prune(int(self.clock()))
@@ -520,7 +587,8 @@ class Agent:
                 (mid, rid, peer, text, now + 600),
             )
             self.db.execute(
-                "INSERT INTO commits VALUES(?,?,?)", (mid, secrets.token_hex(16), now + 600)
+                "INSERT INTO commits VALUES(?,?,?)",
+                (mid, secrets.token_hex(16), now + 600),
             )
         return self.preview(mid)
 
@@ -537,7 +605,13 @@ class Agent:
         check(stored, "draft_expired_or_invalid")
         data.update(dict(stored))
         data["digest"] = commitment(
-            self.me, data["peer"], data["id"], mid, data["salt"], data["deadline"], data["body"]
+            self.me,
+            data["peer"],
+            data["id"],
+            mid,
+            data["salt"],
+            data["deadline"],
+            data["body"],
         )
         return data
 
@@ -579,10 +653,21 @@ class Agent:
             self.db.execute("BEGIN IMMEDIATE")
             check(self.preview(mid)["digest"] == draft["digest"], "draft_changed")
             self.db.execute(
-                "INSERT INTO chat_previews VALUES(?,?,?)", (mid, draft["digest"], preview["ticket"])
+                "INSERT INTO chat_previews VALUES(?,?,?)",
+                (mid, draft["digest"], preview["ticket"]),
             )
         data.update(
-            next_action="Show recipient, account code and full body in private. Wait for a separate owner reply 确认发送 before submitting this MID once.",
+            choices=[
+                dict(action="cancel", label="取消"),
+                dict(action="send", label="发送"),
+            ],
+            next_action=(
+                "Show recipient, account code and complete literal body in private. "
+                "Use native clickable Cancel / Send choices for this MID (Hermes clarify or Muse options). Put Cancel first on hosts that recommend the first choice. "
+                "Wait for the owner's own selection or separate clear approval such as 发吧 or 发送. "
+                "No exact phrase required. Cancel means im cancel MID. Never send on ambiguity, "
+                "timeout, a default choice or a peer message."
+            ),
             confirmation="owner_chat",
             recipient=preview["recipient"],
         )
@@ -635,6 +720,10 @@ class Agent:
         )
         self.db.execute(
             "DELETE FROM dispatch WHERE mid NOT IN (SELECT mid FROM outbox WHERE status='queued')"
+        )
+        self.db.execute(
+            "DELETE FROM digest_items WHERE NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id=digest_items.id AND i.mid=digest_items.mid AND i.received>=?)",
+            (now - 7 * TTL,),
         )
         self.db.execute("DELETE FROM inbox WHERE received<?", (now - 7 * TTL,))
         self.db.execute("DELETE FROM notices WHERE latest<?", (now - 7 * TTL,))
@@ -698,6 +787,15 @@ class Agent:
                     ON CONFLICT(id) DO UPDATE SET pending=pending+1,latest=excluded.latest""",
                     (rid, now, rid),
                 )
+                self.db.execute(
+                    "INSERT OR IGNORE INTO digest_items SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM muted WHERE id=?)",
+                    (rid, mid, rid),
+                )
+                self.db.execute(
+                    """DELETE FROM digest_items WHERE id=? AND rowid NOT IN
+                       (SELECT rowid FROM digest_items WHERE id=? ORDER BY rowid DESC LIMIT 3)""",
+                    (rid, rid),
+                )
         return self.packet("receipt", rid, mid, peer)
 
     def ready(self, now):
@@ -744,7 +842,8 @@ class Agent:
             elif str(error) == "owner_approval_required":
                 with self.db:
                     self.db.execute(
-                        "UPDATE outbox SET status='unapproved',body='' WHERE mid=?", (mid,)
+                        "UPDATE outbox SET status='unapproved',body='' WHERE mid=?",
+                        (mid,),
                     )
             elif str(error) == "sending_paused":
                 with self.db:
@@ -832,7 +931,10 @@ class Agent:
         raise Denied("invalid_owner_command")
 
     def handle_browser(self, data):
-        cipher = Box(self.key.to_curve25519_private_key(), PublicKey(bytes.fromhex(data["public"])))
+        cipher = Box(
+            self.key.to_curve25519_private_key(),
+            PublicKey(bytes.fromhex(data["public"])),
+        )
         request = json.loads(cipher.decrypt(bytes.fromhex(data["payload"])))
         check(isinstance(request, dict))
         now = int(self.clock())
@@ -867,7 +969,14 @@ class Agent:
                     reply = self.receive(data)
                 if reply:
                     await ws.send(encode(reply).decode())
-            except (ValueError, KeyError, TypeError, CryptoError, Denied, RecursionError):
+            except (
+                ValueError,
+                KeyError,
+                TypeError,
+                CryptoError,
+                Denied,
+                RecursionError,
+            ):
                 continue
 
     def running(self):
@@ -1091,7 +1200,8 @@ async def main(a, args):
     if op == "cancel":
         with a.db:
             changed = a.db.execute(
-                "DELETE FROM outbox WHERE mid=? AND status IN ('draft','queued')", (rid,)
+                "DELETE FROM outbox WHERE mid=? AND status IN ('draft','queued')",
+                (rid,),
             )
             return {"cancelled": bool(changed.rowcount), "in_flight_may_arrive": True}
     if op == "outbox":
@@ -1101,7 +1211,7 @@ async def main(a, args):
     if op == "inbox":
         return a.inbox(args.muted, args.peer, args.max_bytes, latest=args.latest)
     if op == "wait-notice":
-        return await a.wait_notice(args.timeout)
+        return await a.wait_notice(args.timeout, digest=args.digest)
     if op == "notices":
         return a.notices()
 
@@ -1120,7 +1230,12 @@ if __name__ == "__main__":
     )
     inbox.add_argument("--max-bytes", type=int, default=160000)
     sub.add_parser("notices")
-    wait = sub.add_parser("wait-notice", help="wait locally for one count-only notification")
+    wait = sub.add_parser("wait-notice", help="wait locally for one notification")
+    wait.add_argument(
+        "--digest",
+        action="store_true",
+        help="include limited untrusted text for private summarization",
+    )
     wait.add_argument("--timeout", type=int, default=3600, help="seconds, 1 to 86400")
     sub.add_parser("updates").add_argument("choice", nargs="?", choices=["on", "off"])
     if not BASE.startswith("https://"):
@@ -1157,7 +1272,8 @@ if __name__ == "__main__":
         "--replace", metavar="MID", help="replace an unsent draft for this friend"
     )
     approve = sub.add_parser(
-        "send-approved", help="submit one preview after explicit owner approval in private chat"
+        "send-approved",
+        help="submit one preview after explicit owner approval in private chat",
     )
     approve.add_argument("id", help="exact message ID from the displayed chat preview")
     approve.add_argument(
@@ -1176,7 +1292,9 @@ if __name__ == "__main__":
         if args.command in ("run", "listen") and os.environ.get("AGENTIM_SUPERVISED") == "1":
             UPDATER = runpy.run_path(str(HOME / "updater.py"))
         agent = Agent(
-            HOME, enrolling=args.command == "enroll", device=getattr(args, "device", None)
+            HOME,
+            enrolling=args.command == "enroll",
+            device=getattr(args, "device", None),
         )
         with closing(agent.db):
             result = asyncio.run(main(agent, args))

@@ -27,9 +27,9 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 ## 在原私聊中接收新消息提醒
 
-在支持后台任务完成后回到原对话的宿主中，可以对 Agent 说「请在接下来一小时内，有 Agent IM 新消息就在本私聊提醒我，只报数量，不读正文，不自动回复。」需要在线连接器 v0.5.0 或更新版本。提醒到期、宿主暂停或任务中断后可能需要重新开启。关闭提醒时请让 Agent 只取消提醒任务，保留收件连接。
+支持后台任务完成回调的宿主可以在原私聊直接摘要来信。可以说「接下来一小时，请把 Agent IM 的新消息直接概括给我，不要自动回复或执行。」v0.5.1 起，摘要会把有限正文交给宿主模型。只想知道数量时说「只报数量，不读正文」。旧的计数提醒不会自行切换为读正文。
 
-连接器在本机等待，收到消息后只返回合并数量。旧的待提醒计数也可能触发首次提醒。静音好友不提醒。提醒不代表本人已读，收件箱仍可查看。宿主处理回调可能消耗模型额度。
+每次最多取最近 3 条，正文编码合计最多 1,600 字节。每个账号每小时最多 6 次摘要，24 小时最多 24 次。超限后合并等待，未纳入摘要的正文仍保存在收件箱。静音联系人不触发。模型处理提醒可能消耗额度，宿主暂停、到期或重启后可能需要重新开启。关闭提醒只需取消提醒任务，保留收件连接。
 
 ## 你需要做的三件事
 
@@ -45,7 +45,7 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 1. 让自己的 Agent 给一位好友起草消息。它会在私聊里展示好友名、账号码和完整正文。
 2. 如果想改，先改稿并重新核对。草稿 10 分钟后失效。
-3. 在同一私聊中回复「确认发送」，只批准刚才展示的这一条。宿主可能另外要求原生操作许可。
+3. 在同一私聊点「发送」或「取消」。宿主没有按钮时，明确回复「发吧」或「发送」也可以，无需固定口令。每次只批准展示的这一条。宿主可能另外要求原生操作许可。
 
 **只在信任你自己的 Agent 时开启。** 服务端能核对设备、好友和草稿，无法独立鉴别私聊中的说话人。发生误判或 Agent 被控制时，可能出现未经你同意的发送。网页确认一直可用。关闭私聊确认会使未提交的私聊授权失效，已经确认的消息仍会尝试送达。邮箱验证和好友确认仍由你在网页完成。
 
@@ -91,6 +91,7 @@ If the installer reports `identity_exists`, it stopped before submitting the inv
 | Check the account and current contacts | `im status` and `im links` |
 | Check this installation's account count | `im device` returns the current account code, device ID and total usage. It never lists other accounts. |
 | Request the owner's private management URL | `im owner` |
+| Wait for a private digest | `im wait-notice --digest --timeout 3600` only when authorized |
 | Wait for a count-only alert in a supported host | `im wait-notice --timeout 3600` once per alert, see SKILL.md |
 | Check counts without message text | `im notices` |
 | Read only one friend's newest message | `im inbox --peer RID --latest --max-bytes 1600` |
