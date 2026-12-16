@@ -106,7 +106,7 @@ def ensure_unused(home):
             for name in ("private.key", "agent.db")
         ),
         "identity_exists: No invitation submitted. Choose an unused --profile NAME for "
-        "a separate identity. Only for your own device, verify the saved code and use "
+        "a separate identity. Only for your own account, verify the 12-character code and use "
         "that installation's im enroll --device CODE. See SKILL.md for older versions.",
     )
 
@@ -306,7 +306,7 @@ def main():
         )
         require(
             enrolled.returncode == 0,
-            "Could not enroll this device. Keep its keys and retry the original invitation.",
+            "Enrollment stopped. No new listener started. Keep existing keys and check the error above.",
         )
         reply = json.loads(enrolled.stdout)
         if args.hosted:

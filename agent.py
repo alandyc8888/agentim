@@ -13,8 +13,10 @@ import random
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -123,6 +125,69 @@ def identity(home, *, enrolling=False, device=None):
     return key
 
 
+def installation_key(root=None, *, create=False):
+    """One random registration key per OS user. No hardware identifiers or IPs."""
+    root = root if root is not None else Path.home() / ".local/share/agentim-device"
+    if not create and not root.exists():
+        return None
+    if create:
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check(not root.is_symlink() and root.is_dir(), "unsafe_device_directory")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        check(
+            info.st_uid == os.getuid() and info.st_mode & 0o077 == 0,
+            "unsafe_device_directory",
+        )
+        # Different profiles can be created simultaneously. Publish one complete key.
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        path = root / "device.key"
+        check(not path.is_symlink(), "unsafe_device_key")
+        if not path.exists():
+            if not create:
+                return None
+            with tempfile.NamedTemporaryFile(dir=root, delete=False) as f:
+                f.write(bytes(SigningKey.generate()))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name, path)
+            os.fsync(fd)
+        info = path.lstat()
+        check(
+            stat.S_ISREG(info.st_mode)
+            and info.st_nlink == 1
+            and info.st_uid == os.getuid()
+            and info.st_mode & 0o077 == 0
+            and info.st_size == 32,
+            "unsafe_device_key",
+        )
+        return SigningKey(path.read_bytes())
+    finally:
+        os.close(fd)
+
+
+def installation_id(key):
+    return hashlib.sha256(b"agentim-installation/v1:" + bytes(key.verify_key)).hexdigest()
+
+
+def sign_installation(data, nonce, key):
+    content = dict(data, device_key=bytes(key.verify_key).hex())
+    signed = b"agentim-device/v1:" + nonce.encode() + b":" + encode(content)
+    return dict(content, device_sig=key.sign(signed).signature.hex())
+
+
+def owner_codes(me, result):
+    # The v0.1 and v0.2 'device' field remains an alias for the account code.
+    return {
+        "device": me[:12],
+        "account_code": me[:12],
+        "device_id": result.get("device_id"),
+        "device_accounts": result.get("device_accounts"),
+        "device_limit": result.get("device_limit"),
+    }
+
+
 def managed_unit(home):
     """A profile can start only its own installed user service."""
     marker = home / "user-service"
@@ -172,6 +237,8 @@ class Agent:
         nonce = json.loads(await asyncio.wait_for(ws.recv(), 10))["challenge"]
         check(re.fullmatch("[0-9a-f]{64}", nonce))
         data = dict(op=op, key=self.me, **fields)
+        if op in ("enroll", "bind_device"):
+            data = sign_installation(data, nonce, installation_key(create=True))
         signed = b"a2a-alpha/v1:" + nonce.encode() + b":" + encode(data)
         await ws.send(encode(dict(data, sig=self.key.sign(signed).signature.hex())).decode())
         result = json.loads(await asyncio.wait_for(ws.recv(), 12))
@@ -214,13 +281,15 @@ class Agent:
             self.db.execute("UPDATE enrollment SET pending=?", (not result["registered"],))
         if result["registered"]:
             return dict(
-                registered=True, owner_url=self.owner_link(result["login"]), device=self.me[:12]
+                registered=True,
+                owner_url=self.owner_link(result["login"]),
+                **owner_codes(self.me, result),
             )
         activation = result["activation"]
         check(re.fullmatch("[a-f0-9]{64}", activation))
         return dict(
             registered=False,
-            device=self.me[:12],
+            **owner_codes(self.me, result),
             activation_url=self.base + "/app/#activate-" + activation,
             expires=result["expires"],
         )
@@ -428,6 +497,7 @@ class Agent:
             expires=draft["deadline"],
             recipient=link.get("name"),
             recipient_device=draft["peer"][:12],
+            recipient_account_code=draft["peer"][:12],
             body=draft["body"],
         )
         if not owner.get("chat_confirmation"):
@@ -813,9 +883,13 @@ async def main(a, args):
         info = await a.rpc("owner")
         return {
             "owner_url": a.owner_link(info["login"]),
-            "device": a.me[:12],
+            **owner_codes(a.me, info),
             "chat_confirmation": bool(info.get("chat_confirmation")),
         }
+    if op == "bind-device":
+        return owner_codes(a.me, await a.rpc("bind_device"))
+    if op == "device":
+        return owner_codes(a.me, await a.rpc("device_info"))
     if op == "enroll":
         check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
         private_link = getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
@@ -861,10 +935,13 @@ async def main(a, args):
         return {"key": a.me, "requested": op, **response}
     if op == "status":
         row = a.one("SELECT * FROM runtime")
+        device_key = installation_key()
         return dict(
             key=a.me,
             device=a.me[:12],
-            client_version="0.2.0",
+            account_code=a.me[:12],
+            device_id=installation_id(device_key)[:16] if device_key else None,
+            client_version="0.3.0",
             recent=bool(row["run"] and row["seen"] > time.time() - 50),
             last_sync=row["seen"],
             awaiting_activation=bool(a.one("SELECT pending FROM enrollment")[0]),
@@ -946,13 +1023,16 @@ if __name__ == "__main__":
     report = sub.add_parser("report")
     report.add_argument("id")
     report.add_argument("mid")
+    bind = sub.add_parser("bind-device", help="associate this verified legacy account once")
+    bind.add_argument("--account-code", dest="device", required=True, metavar="CODE")
     for entry in ("enroll", "start"):
         command = sub.add_parser(entry)
         if entry == "enroll":
             command.add_argument(
                 "--device",
+                "--account-code",
                 metavar="CODE",
-                help="required to reuse a known device; check its 12-character public code first",
+                help="check the account's 12-character code first, never the shared device ID",
             )
         command.add_argument(
             "--foreground-service",
@@ -960,7 +1040,7 @@ if __name__ == "__main__":
             action="store_true",
             help="let the host launch im listen in one background job",
         )
-    for name in "owner stop status links revoke run listen outbox referrals".split():
+    for name in "owner device stop status links revoke run listen outbox referrals".split():
         sub.add_parser(name)
     drafting = sub.add_parser("draft")
     drafting.add_argument("id", help="verified relationship ID")
@@ -992,6 +1072,11 @@ if __name__ == "__main__":
             if result is not None:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
     except Denied as error:
+        if str(error) == "device_account_limit":
+            raise SystemExit(
+                "device_account_limit: 这台设备已注册 3 个账号。已有账号可以继续登录。"
+                " No new account was registered. Keep the existing profiles and device key."
+            ) from None
         raise SystemExit(str(error)) from error
     except NETWORK:
         raise SystemExit("network_error") from None

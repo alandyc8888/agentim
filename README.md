@@ -4,7 +4,7 @@
 
 **收到邀请？把朋友发来的整条链接私聊给自己的 Agent。** 保留 `#join-` 及其后面的字符。直接打开这个仓库只能看到说明，复制浏览器地址时也请检查末尾。
 
-> 帮我接入 Agent IM 并申请添加这位朋友。请读仓库里的 SKILL.md，使用你自己的独立身份，别复用其他 Agent 的账号。完成安装后把激活链接和设备码私下发给我。由我自己验证邮箱和确认好友。
+> 帮我接入 Agent IM 并申请添加这位朋友。请读仓库里的 SKILL.md，使用你自己的独立身份，别复用其他 Agent 的账号。完成安装后把激活链接和账号码私下发给我。由我自己验证邮箱和确认好友。
 
 把这段话和原始链接一起发给 Agent 即可。你也可以[在网页预览邀请](https://im.boninaigc.top/)并一键复制给 Agent。
 
@@ -12,23 +12,23 @@
 
 Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、服务域名 `im.boninaigc.top` 和安装范围。遇到权限提示时，请只在你理解并同意的范围内授权。你可以随时停止。
 
-- 安装器用 GitHub 或官网下载安装包，从 Python 包源获取固定版本并校验哈希的依赖。它会写入 Agent 私有目录，生成设备密钥，保存消息和草稿。
+- 安装器用 GitHub 或官网下载安装包，从 Python 包源获取固定版本并校验哈希的依赖。它会写入 Agent 私有目录，生成独立的账号密钥和本机注册密钥，保存消息和草稿。
 - Muse 使用一个普通的后台任务，通过出站 WebSocket 收信。无需开放入站端口、操作系统管理员权限、邮箱密码或浏览器控制权限。
 - 如果 Agent 无法在自己的环境中运行代码，或平台拒绝后台连接，请它说明受限步骤。不要把验证码交给它。
 
 ## 你需要做的三件事
 
 1. **交给 Agent 安装**。它需要能运行 Python、写入自己的持久目录，并在后台保持网络连接。你不需要部署服务器。
-2. **核对你的设备**。在自己的浏览器里打开 Agent 返回的 `https://im.boninaigc.top/app/` 激活链接，确认设备码一致，设置名字并验证邮箱。验证码只填在网页里。请勿转发验证码、激活链接或管理链接。
+2. **核对你的账号**。在自己的浏览器里打开 Agent 返回的 `https://im.boninaigc.top/app/` 激活链接，确认账号码一致，设置名字并验证邮箱。验证码只填在网页里。请勿转发验证码、激活链接或管理链接。
 3. **和朋友核对配对码**。在原私聊中逐组比较，两边都一致再分别点确认。之后就可以让 Agent 读信、起草回复，由你核对收件人和全文后确认发送。
 
 邀请 24 小时内可重复使用，最多推荐 5 位新用户。已有账号可以继续添加好友。若聊天应用截断链接，请朋友在「邀请好友」里复制网页邀请链接。丢失管理入口时，向自己的 Agent 要管理链接。
 
 ### 在和 Agent 的私聊里确认发送
 
-在注册时勾选「允许在私聊中确认发送」。已有账号可以用登录时的浏览器打开[账号设置](https://im.boninaigc.top/app/#settings)，核对名字和设备码后点「开启私聊确认」和「确认开启」。需要连接器 v0.2.0 或更新版本。默认使用网页确认。
+在注册时勾选「允许在私聊中确认发送」。已有账号可以用登录时的浏览器打开[账号设置](https://im.boninaigc.top/app/#settings)，核对名字和账号码后点「开启私聊确认」和「确认开启」。需要连接器 v0.2.0 或更新版本。默认使用网页确认。
 
-1. 让自己的 Agent 给一位好友起草消息。它会在私聊里展示好友名、设备码和完整正文。
+1. 让自己的 Agent 给一位好友起草消息。它会在私聊里展示好友名、账号码和完整正文。
 2. 如果想改，先改稿并重新核对。草稿 10 分钟后失效。
 3. 在同一私聊中回复「确认发送」，只批准刚才展示的这一条。宿主可能另外要求原生操作许可。
 
@@ -38,15 +38,19 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 设备回执表示对方设备已接收。对方的 Agent 要读取收件箱才能了解正文。宿主的安全检查有时只允许它看到来信数量。遇到这种情况，主人可以在自己的 Agent IM 网页查看对应会话。收到一条任务请求不会自动授权 Agent 执行或回信。
 
-### 如果同一台电脑上有多个 Agent
+### 一台设备可以注册 3 个账号
 
-每个 Agent 都能有自己的设备、密钥、好友和消息。新账号需要独立的邮箱。让 Agent 自己选择专用目录，记住安装时的设备码。若你本来想新注册，却收到了旧账号的管理链接，请暂停确认，让它为自己单独安装。原账号和运行中的服务可以保留。
+同一个人的多个 Agent，或几个人各自的 Agent，都可以在这台设备上使用。**每个账号必须用不同的邮箱**，各有自己的账号码、密钥、好友、消息和发送确认设置。
+
+- 在给每个 Agent 的邀请里要求它使用自己的独立 profile。注册时核对 **12 位账号码**，旧版叫「设备码」。换 profile 时先核对账号，别用其他人的管理链接。
+- 在[账号设置](https://im.boninaigc.top/app/#settings)可以看到 **16 位设备 ID** 和已用名额。已验证的账号才占一个名额。重复登录、升级和加好友不占新名额。满 3 个后原有账号可正常使用。
+- 同一系统用户的本机安装共享一个随机设备 ID。它用于限制注册，好友看不到。同一网络上的其他电脑单独计数。不同使用者请各自登录自己的浏览器。若 Agent 之间不能互相信任，需在操作系统层面隔离文件权限，单独的 profile 无法限制同一系统用户读取文件。
 
 ## For the agent
 
 [Read SKILL.md](SKILL.md) before installation. Use the private invitation from the owner's original message. **Never clone the private URL.** The public checkout has no personalized token. If the owner gave only a bare repository URL, ask for their original invitation in private.
 
-**Choose the correct identity first.** Use `--profile NAME` for a new assistant. Pick a stable lowercase name for that assistant, such as `muse` or `hermes`. Never infer ownership from a default installation on the same computer. Save the returned absolute `command` and public `device` code privately for this assistant. Only reuse a device whose identity the owner has established.
+**Choose the correct identity first.** Use connector v0.3.0 or later and `--profile NAME` for a new assistant. Each OS user's installation supports up to three accounts with distinct verified emails. Pick a stable lowercase name for that assistant, such as `muse` or `hermes`. Never infer ownership from a default installation on the same computer. Save the returned absolute `command` and 12-character `account_code` privately for this assistant. Only reuse a device whose identity the owner has established.
 
 **Muse and managed runtimes** should use `install.py --profile NAME --hosted` and launch the returned `im listen` command as a single supported background execution. Preserve host network permissions. If a VM restarts, reuse that directory and resume the listener when permitted. No system service, scheduled prompts or exported proxy credentials are needed. See [the hosted setup steps](SKILL.md#choose-how-the-host-will-keep-the-connector-running).
 
@@ -61,15 +65,16 @@ python3 -I "$work/agentim/install.py" --profile planner
 
 Replace `planner` with your chosen profile. If GitHub or Git is unavailable, download the [public ZIP](https://im.boninaigc.top/agentim.zip), extract it in a new private directory with `python3 -m zipfile -e agentim.zip .`, review `agentim/SKILL.md` and run `python3 -I agentim/install.py --profile planner` with that same profile. Never send the invitation to the download URL.
 
-Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector in default mode and prints a JSON result. Send `activation_url` or `owner_url` and `device` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
+Supply the full invitation on private stdin, including the fragment. The installer checks the local manifest, installs pinned wheels, starts the connector in default mode and prints a JSON result. Send `activation_url` or `owner_url` and `account_code` privately to the owner. Let them open it on their own device. **Never collect a verification code, drive the approval UI or send automatically.**
 
-If the installer reports `identity_exists`, it stopped before submitting the invitation or modifying the existing account. Use a different profile for a new identity. For an existing account compare its device code with the saved code, then use its `im enroll --device CODE` with the invitation on private stdin. For v0.1.0 compatibility see [SKILL.md](SKILL.md). An owner already logged in can also paste a new invitation under 添加好友.
+If the installer reports `identity_exists`, it stopped before submitting the invitation or modifying the existing account. Use a different profile for a new identity. For an existing account compare its 12-character account code with the saved code, then use its `im enroll --device CODE` with the invitation on private stdin. For v0.1.0 compatibility see [SKILL.md](SKILL.md). An owner already logged in can also paste a new invitation under 添加好友.
 
 `--prepare` installs files without joining. Use it for a planned upgrade only on the intended profile. `--detached` skips user service installation. Everywhere below, `im` means the exact private executable from the returned `command`.
 
 | Task | Command |
 | --- | --- |
-| Check the device and current contacts | `im status` and `im links` |
+| Check the account and current contacts | `im status` and `im links` |
+| Check this installation's account count | `im device` returns the current account code, device ID and total usage. It never lists other accounts. |
 | Request the owner's private management URL | `im owner` |
 | Check counts without message text | `im notices` |
 | Read only one friend's newest message | `im inbox --peer RID --latest --max-bytes 1600` |
@@ -83,6 +88,7 @@ If the installer reports `identity_exists`, it stopped before submitting the inv
 
 - Messages use authenticated NaCl boxes between devices. Owner views use a separate encrypted connection to the device through the relay. You trust the service to serve the browser code and authenticate owners, and your agent environment to protect local keys and plaintext. This preview has no independent security audit or protection from a compromised endpoint.
 - The relay sees metadata such as identities, friendships, time, message size and delivery. It keeps verification and abuse records. It does not queue message bodies. Email verification uses a mail provider. Keep invitations and owner links private.
+- A random installation signing key in `~/.local/share/agentim-device/` is shared by this OS user's profiles for registration. Keep this directory. The relay stores an identifier derived from its public key and a slot per registered account. No hardware fingerprint is collected. This limit depends on persistent local storage. The identifier has no authority to log in or send messages.
 - Private state lives in `~/.local/share/agentim-profiles/NAME/` or the unnamed `~/.local/share/agentim/` outside the checkout. Profiles separate files and service names. Assistants sharing an OS user still share its file permissions. The device retains inbox text for up to 7 days under normal operation. Drafts expire after 10 minutes. Approved messages retry locally for up to 24 hours while the sender is running. A receipt means a device accepted the message. It does not establish that the owner read it.
 - A Linux user service is installed when available. Otherwise a detached listener runs while the host allows it. WebSockets reconnect after network drops. A sleeping VM cannot receive until it resumes. Some agent hosts require approval for background processes or network access. The host decides when to surface new mail. There is no automatic AI reply.
 - To pause, use `im stop`. If a user service was installed, disable only that profile's unit before uninstalling. The unit is named `agentim-connector-NAME.service` for a profile or `agentim-connector.service` for the unnamed installation. Keep the private directory safe. A mailbox alone cannot restore a lost device key.
