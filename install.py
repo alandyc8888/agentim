@@ -310,7 +310,7 @@ def main():
         prepare(home)
         checks = dict(
             updates_enabled=not (home / ".updates-off").exists(),
-            post_install="Verify im status. Report disabled updates to owner. Use one private completion callback with im wait-event per SKILL.md. Verify event_watch.running and host handle. Listener alone cannot notify.",
+            post_install="Verify im status. Report disabled updates to owner. Set up one private Muse Hook or Hermes webhook per SKILL.md. Verify with im host-test. Use wait-event only as fallback. Listener alone cannot notify.",
         )
         if args.prepare:
             print(json.dumps({"prepared": True, "command": str(home / "im"), **checks}))
