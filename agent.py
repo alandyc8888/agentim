@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.7.1"
+VERSION = "0.8.0"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -42,6 +42,7 @@ CAPABILITIES = [
     "private_pairing",
     "pair_alerts",
     "unified_events",
+    "persistent_mail",
     "digest",
 ]
 UPDATER = None
@@ -154,6 +155,7 @@ def local(home):
     CREATE TABLE IF NOT EXISTS event_config(
         id INTEGER PRIMARY KEY CHECK(id=1),pairs INTEGER,mail TEXT,until INTEGER,revision TEXT);
     INSERT OR IGNORE INTO event_config VALUES(1,1,'off',0,'');
+    CREATE TABLE IF NOT EXISTS mail_migrations(version INTEGER PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS update_fetch(
         id INTEGER PRIMARY KEY CHECK(id=1),version TEXT NOT NULL,fetched INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS outgoing_alerts(id TEXT PRIMARY KEY,expires INTEGER);
@@ -169,6 +171,17 @@ def local(home):
     CREATE TABLE IF NOT EXISTS runtime(id INTEGER PRIMARY KEY,run INTEGER,seen INTEGER);
     INSERT OR IGNORE INTO runtime VALUES(1,0,0);
     """)
+    # v0.7 stored both default-off and explicit-off as ('off', 0).
+    # Transition once under the writer lock. Never include pre-upgrade mail
+    # in automatic digests or alter the encrypted transport or inbox history.
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("INSERT OR IGNORE INTO mail_migrations VALUES(1)").rowcount:
+            if db.execute(
+                "UPDATE event_config SET mail='digest',until=-1 WHERE mail='off' AND until=0"
+            ).rowcount:
+                db.execute("DELETE FROM digest_items")
+                db.execute("UPDATE notices SET pending=0 WHERE pending>0")
     return db
 
 
@@ -562,6 +575,11 @@ class Agent:
         self._revision_hash = h.hexdigest()
         return self._revision_hash
 
+    def mail_mode(self, row):
+        if row["until"] == -1 or self.clock() < row["until"]:
+            return row["mail"]
+        return "off"
+
     def event_status(self):
         row = self.one("SELECT * FROM event_config WHERE id=1")
         receipt = self.one("SELECT version,fetched FROM update_fetch WHERE id=1")
@@ -569,29 +587,35 @@ class Agent:
             last_update_fetch=dict(receipt) if receipt else None,
             running=self.has_waiter(".event-watcher.lock"),
             pairs=bool(row["pairs"]),
-            mail=row["mail"] if self.clock() < row["until"] else "off",
-            mail_until=row["until"],
+            mail=self.mail_mode(row),
+            mail_persistent=row["until"] == -1,
+            mail_until=None if row["until"] == -1 else row["until"],
             callback_verified=False,
             command=[str(self.home / "im"), "wait-event", "--timeout", "0"],
             next_action="On first private interaction read the current SKILL.md. Migrate any old reminder tasks to one host completion callback with this command. Preserve opt-outs and expiry. On wake reload SKILL.md, run im events, rearm once. Never use detached shell jobs.",
         )
 
     def configure_events(self, pairs, mail, seconds):
+        if mail == "on":
+            mail = "digest"
         check(
             pairs in (None, "on", "off") and mail in (None, "off", "count", "digest"),
             "invalid_event_setting",
         )
         check(
-            (0 < seconds <= TTL) if mail in ("count", "digest") else seconds == 0,
+            (seconds is None or 0 < seconds <= TTL)
+            if mail in ("count", "digest")
+            else seconds in (None, 0),
             "specify_mail_window",
         )
         with self.db:
             if pairs is not None:
                 self.db.execute("UPDATE event_config SET pairs=? WHERE id=1", (int(pairs == "on"),))
             if mail is not None:
+                until = int(self.clock()) + seconds if seconds else (-1 if mail != "off" else 0)
                 self.db.execute(
                     "UPDATE event_config SET mail=?,until=? WHERE id=1",
-                    (mail, int(self.clock()) + seconds if seconds else 0),
+                    (mail, until),
                 )
         return self.event_status()
 
@@ -644,11 +668,7 @@ class Agent:
                         self.pair_ids(True, since) or self.pair_ids(False, since)
                     ):
                         reason = "pair"
-                    elif (
-                        cfg["until"] > self.clock()
-                        and cfg["mail"] != "off"
-                        and self.mail_ready(cfg["mail"] == "digest")
-                    ):
+                    elif self.mail_mode(cfg) != "off" and self.mail_ready(cfg["mail"] == "digest"):
                         reason = "mail"
                     if reason:
                         return dict(
@@ -676,7 +696,7 @@ class Agent:
                     if pair:
                         events.append(pair)
             if cfg["mail"] != "off":
-                mail = self.collect_mail(cfg["mail"] == "digest")
+                mail = self.collect_mail(cfg["mail"] == "digest", unified=True)
                 if mail:
                     events.append(mail)
             with self.db:
@@ -861,11 +881,15 @@ class Agent:
             untrusted_messages=list(reversed(items)),
         )
 
-    def notices(self, *, digest=False):
+    def notices(self, *, digest=False, unified=False):
         # Plain notices never include remote content.
         now = int(self.clock())
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            if unified:
+                mode = self.mail_mode(self.one("SELECT * FROM event_config WHERE id=1"))
+                if mode != ("digest" if digest else "count"):
+                    return None
             self.prune(now)
             if digest and (
                 not self.digest_available(now)
@@ -902,9 +926,9 @@ class Agent:
             now - 60,
         )
 
-    def collect_mail(self, digest):
+    def collect_mail(self, digest, *, unified=False):
         if self.mail_ready(digest):
-            rows = self.notices(digest=digest)
+            rows = self.notices(digest=digest, unified=unified)
             if rows and digest:
                 return rows
             if rows:
@@ -1689,8 +1713,8 @@ if __name__ == "__main__":
     sub.add_parser("events").add_argument("--since", type=int, default=0)
     settings = sub.add_parser("event-settings")
     settings.add_argument("--pairs", choices=("on", "off"))
-    settings.add_argument("--mail", choices=("off", "count", "digest"))
-    settings.add_argument("--seconds", type=int, default=0)
+    settings.add_argument("--mail", choices=("on", "off", "count", "digest"))
+    settings.add_argument("--seconds", type=int, help="1–86400; omit for ongoing alerts")
     sub.add_parser("notices")
     wait = sub.add_parser("wait-notice", help="wait locally for one notification")
     wait.add_argument(

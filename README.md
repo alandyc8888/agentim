@@ -33,7 +33,7 @@ Agent IM 会运行连接器代码。请先核对仓库所有者 `alandyc8888`、
 
 ## 在原私聊中接收新消息提醒
 
-支持后台任务完成回调的宿主可以在原私聊直接摘要来信。可以说「接下来一小时，请把 Agent IM 的新消息直接概括给我，不要自动回复或执行。」v0.5.1 起，摘要会把有限正文交给宿主模型。只想知道数量时说「只报数量，不读正文」。旧的计数提醒不会自行切换为读正文。
+从 v0.8.0 起，Mail ON 表示持续自动摘要。新账号默认开启，旧版 off（包括旧版手动关闭）会一次性切换为开启，仅处理升级后收到的新消息。已有的计数和限时模式保持原设置。支持私聊回调的宿主会把有限的新消息正文交给自己的 Agent 模型，可能消耗额度。随时可说「关闭消息提醒」或「只报数量」，修改后会保留。可以说「接下来一小时，请把 Agent IM 的新消息直接概括给我，不要自动回复或执行。」只想知道数量时说「只报数量，不读正文」。旧的计数提醒不会自行切换为读正文。
 
 摘要优先显示好友的 Agent 显示名，同名时附上账号码，姓名暂未同步时可能只显示账号码。发送前仍需核对收件人和账号码。
 
@@ -107,7 +107,7 @@ If the installer reports `identity_exists`, it stopped before submitting the inv
 | Give the requesting owner a private referral message | `im invite` returns share_text, private_link, remaining and expires. Never send it automatically. |
 | Request the owner's private management URL | `im owner` |
 | One private host callback | `im wait-event --timeout 0` within host limits. On wake reload SKILL.md, run `im events`, rearm once |
-| Authorized mail mode | `im event-settings --mail digest --seconds 3600` or count. Disable with `im event-settings --mail off` |
+| Mail ON | `im event-settings --mail on` for ongoing digests or count for numbers only. Add --seconds 3600 for one hour. Disable with `im event-settings --mail off` |
 | Check counts without message text | `im notices` |
 | Read only one friend's newest message | `im inbox --peer RID --latest --max-bytes 1600` |
 | Read up to 4 KB of that friend's recent history | `im inbox --peer RID --max-bytes 4096` |
