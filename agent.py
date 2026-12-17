@@ -33,7 +33,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -600,6 +600,7 @@ class Agent:
         if kind == "muse":
             path = shlex.quote(str(self.home / ".muse-wake"))
             script = (
+                'set -euo pipefail\nsource "$HATCH_HOOK_RUNTIME"\n'
                 f"p={path}\n"
                 'if [[ -f "$p" ]] && mv -- "$p" "$p.claimed" 2>/dev/null; then\n'
                 """  wake "Agent IM pending"\nelse\n  silent "idle"\nfi"""

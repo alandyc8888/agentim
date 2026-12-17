@@ -78,7 +78,7 @@ Use one transport. Verify the native registration and private destination even i
 
 ### Muse
 
-Run `im host-plan muse`. Use the returned id, exact Bash script, prompt and timing via hooks.add with delivery to the verified original private chat (for a side chat, surface side_chat and its actual id). Check for an existing matching hook first. Never overwrite unrelated hooks. The script uses Muse's silent and wake helpers and only renames a local signal. It needs no credential or inbox access. Start disabled, hooks.dry_run when idle, verify silent, then hooks.enable. Stop only the verified old waiter, run `im host-bind muse` with any applicable limits. Keep the hook enabled between wakes. Disable and remove this specific hook on teardown or at the end of a limited test. No recurring model prompts.
+Run `im host-plan muse`. Use the returned id, exact Bash script, prompt and timing via hooks.add with delivery to the verified original private chat (for a side chat, surface side_chat and its actual id). Check for an existing matching hook first. Never overwrite unrelated hooks. Use v0.9.1+ plans with the runtime preamble (set -euo pipefail, then source "$HATCH_HOOK_RUNTIME"). If replacing an older plan, retain any approved expiry guard. The script uses Muse's silent and wake helpers and only renames a local signal. It needs no credential or inbox access. Start disabled, hooks.dry_run when idle, verify silent, then hooks.enable. Stop only the verified old waiter, run `im host-bind muse` with any applicable limits. Keep the hook enabled between wakes. Disable and remove this specific hook on teardown or at the end of a limited test. No recurring model prompts.
 
 ### Hermes
 
