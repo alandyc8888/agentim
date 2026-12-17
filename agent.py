@@ -33,7 +33,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -727,6 +727,8 @@ class Agent:
             active = active and (
                 self.has_waiter(".event-watcher.lock") or row["finished"] > now - 90
             )
+        if host["route"] == "cron:inbox":
+            active = active and bool(host["checked"] and now - host["checked"] < 150)
         return dict(
             generation=row["generation"],
             kind=host["kind"],
@@ -921,11 +923,214 @@ class Agent:
             pass
         return "unavailable"
 
+    async def reconcile_hermes(self):
+        """A local private grant survives signed updates. No host guessing or remote control."""
+        path = self.home / "hermes-inbox.json"
+        if (self.home / ".trial").exists() or not path.exists():
+            return
+        now = int(self.clock())
+        if now < getattr(self, "_next_hermes_check", 0):
+            return
+        self._next_hermes_check = now + 300
+        try:
+            info = path.lstat()
+            check(
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077
+                and info.st_size < 1024,
+                "invalid_private_grant",
+            )
+            grant = json.loads(path.read_bytes())
+            check(
+                isinstance(grant, dict)
+                and grant.get("owner") == self.me
+                and grant.get("delivery") == "inbox",
+                "wrong_grant",
+            )
+            root = Path.home() / ".hermes"
+            cli = Path.home() / ".local/bin/hermes"
+            check(cli.is_file() and os.access(cli, os.X_OK), "missing_hermes_cli")
+            await self.ensure_scheduler(root, grant["profile"], cli)
+        except (
+            Denied,
+            OSError,
+            KeyError,
+            TypeError,
+            ValueError,
+            AttributeError,
+            subprocess.SubprocessError,
+        ):
+            # Never let provisioning interrupt a live socket, or log host output.
+            return
+
+    def scheduler_spec(self, root, profile):
+        check(
+            isinstance(profile, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", profile),
+            "invalid_hermes_profile",
+        )
+        target = root if profile == "default" else root / "profiles" / profile
+        check(
+            target.resolve() == target
+            and target.is_dir()
+            and target.stat().st_uid == os.getuid()
+            and not target.stat().st_mode & 0o022
+            and (target / "config.yaml").is_file(),
+            "unknown_hermes_profile",
+        )
+        name = "agentim-" + self.me[:12] + "-inbox"
+        script = target / "scripts" / (name + ".py")
+        command = str(self.home / "im")
+        grant = str(self.home / "hermes-inbox.json")
+        body = f"""# Agent IM scheduler check. Fail quiet on listener upgrades and command errors.
+import json, os, stat, subprocess
+wake = False
+try:
+    info = os.lstat({grant!r})
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_size > 1024:
+        raise ValueError()
+    with open({grant!r}) as source:
+        if json.load(source) != {dict(owner=self.me,profile=profile,delivery="inbox")!r}:
+            raise ValueError()
+    r = subprocess.run([{command!r}, "hermes-gate"], capture_output=True, timeout=8, check=True)
+    wake = json.loads(r.stdout) == {{"wakeAgent": True}}
+except Exception:
+    pass
+print(json.dumps({{"wakeAgent": wake}}))
+"""
+        prompt = (
+            self.host_plan("hermes")["prompt"]
+            + " This is an authorized private Hermes Inbox callback only when the script reports wakeAgent true. Otherwise do nothing. Never post update details. If nothing is user-facing, return exactly [SILENT]."
+        )
+        return target, name, script, body, prompt
+
+    def register_scheduler(self, root, profile, cli):
+        # The profile must come from an owner-authorized local binding, never remote IM data.
+        target, name, script, body, prompt = self.scheduler_spec(root, profile)
+        scripts = script.parent
+        scripts.mkdir(mode=0o700, exist_ok=True)
+        check(
+            scripts.resolve() == scripts
+            and scripts.stat().st_uid == os.getuid()
+            and (not scripts.stat().st_mode & 0o022 or not target.stat().st_mode & 0o077),
+            "unsafe_hermes_scripts",
+        )
+        store = target / "cron" / "jobs.json"
+
+        def existing():
+            check(store.resolve() == store, "unsafe_hermes_store")
+            data = json.loads(store.read_bytes()) if store.exists() else {"jobs": []}
+            jobs = [
+                item
+                for item in data["jobs"]
+                if item.get("name") == name or item.get("script") == script.name
+            ]
+            if not jobs:
+                return False
+            job = jobs[0]
+            check(
+                len(jobs) == 1
+                and job.get("name") == name
+                and job.get("script") == script.name
+                and job.get("deliver") == "inbox"
+                and job.get("prompt") == prompt
+                and job.get("enabled") is True
+                and not job.get("no_agent"),
+                "hermes_task_paused_or_changed",
+            )
+            return True
+
+        registered = existing()
+        if not script.exists():
+            with script.open("x") as out:
+                os.fchmod(out.fileno(), 0o700)
+                out.write(body)
+        check(
+            not script.is_symlink()
+            and script.is_file()
+            and script.stat().st_uid == os.getuid()
+            and not script.stat().st_mode & 0o022
+            and script.read_text() == body,
+            "hermes_script_changed",
+        )
+        if not registered:
+            proc = subprocess.run(
+                [
+                    str(cli),
+                    "--profile",
+                    profile,
+                    "cron",
+                    "create",
+                    "every 1m",
+                    prompt,
+                    "--script",
+                    script.name,
+                    "--name",
+                    name,
+                    "--deliver",
+                    "inbox",
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=25,
+                env={**os.environ, "HERMES_HOME": str(target)},
+            )
+            check(proc.returncode == 0 and existing(), "hermes_task_not_registered")
+
+    async def ensure_scheduler(self, root, profile, cli):
+        host = self.native()
+        if (
+            host["kind"] != "fallback"
+            or host["deadline"]
+            or self.has_waiter(".event-watcher.lock")
+            or (self.home / ".trial").exists()
+        ):
+            return False
+        await asyncio.to_thread(self.register_scheduler, root, profile, cli)
+        with ExitStack() as stack:
+            self.event_locks(stack)
+            check(self.native() == host, "binding_changed")
+            with self.db:
+                self.reset_check()
+                self.db.execute(
+                    "UPDATE host_wake SET kind='hermes',route='cron:inbox',checked=0,state='scheduled',secret=NULL,port=NULL"
+                )
+        return True
+
+    def hermes_gate(self):
+        """Called by a Hermes scheduler pre-check, never a model or the relay."""
+        quiet = {"wakeAgent": False}
+        now = int(self.clock())
+        with ExitStack() as stack:
+            self.event_locks(stack)
+            host = self.native()
+            if (
+                host["kind"] != "hermes"
+                or host["route"] != "cron:inbox"
+                or (host["deadline"] and host["deadline"] <= now)
+                or (self.home / ".trial").exists()
+            ):
+                return quiet
+            runtime = self.one("SELECT run,seen FROM runtime")
+            if not runtime["run"] or not runtime["seen"] or now - runtime["seen"] >= 50:
+                return quiet
+            with self.db:
+                self.db.execute("UPDATE host_wake SET checked=?", (now,))
+                if host["due"] > now or not self.reason(host["since"]):
+                    return quiet
+                self.mark_dispatch()
+                self.db.execute(
+                    """UPDATE host_wake SET attempts=attempts+1,last_signal=?,due=?,state='scheduled'""",
+                    (now, now + (90, 300, 900, 3600)[min(host["attempts"], 3)]),
+                )
+            return {"wakeAgent": True}
+
     async def signal_host(self):
         now = int(self.clock())
         row = self.native()
         marker = self.home / ".muse-wake"
-        if row["kind"] == "fallback":
+        if row["kind"] == "fallback" or row["route"] == "cron:inbox":
             return
         if row["deadline"] and row["deadline"] <= now:
             marker.unlink(missing_ok=True)
@@ -977,7 +1182,7 @@ class Agent:
             if not native
             else bool(
                 host["checked"]
-                and self.clock() - host["checked"] < 50
+                and self.clock() - host["checked"] < (150 if host["route"] == "cron:inbox" else 50)
                 and (not host["deadline"] or host["deadline"] > self.clock())
             ),
             pairs=bool(row["pairs"]),
@@ -986,6 +1191,7 @@ class Agent:
             mail_until=None,
             verification=self.health(),
             transport=host["kind"],
+            hermes_inbox=host["route"] == "cron:inbox",
             host_until=host["deadline"] or None,
             signal_state=host["state"],
             last_signal=host["last_signal"] or None,
@@ -1790,9 +1996,13 @@ class Agent:
                             return
                         with self.db:
                             self.db.execute("UPDATE runtime SET seen=?", (int(self.clock()),))
-                            self.db.execute("UPDATE host_wake SET checked=?", (int(self.clock()),))
+                            self.db.execute(
+                                "UPDATE host_wake SET checked=? WHERE route IS NOT 'cron:inbox'",
+                                (int(self.clock()),),
+                            )
                         refresh = time.monotonic() + self.wake_delay
                     try:
+                        await self.reconcile_hermes()
                         await self.signal_host()
                     except (Denied, OSError, sqlite3.Error):
                         # A busy host or unavailable signal directory cannot stop IM.
@@ -2055,6 +2265,19 @@ async def main(a, args):
             platform=args.platform,
             chat=args.chat,
         )
+    if op == "hermes-inbox-grant":
+        check(a.me[:12] == args.account_code, "wrong_grant_account")
+        a.scheduler_spec(Path.home()/".hermes", args.profile)
+        path = a.home / "hermes-inbox.json"
+        data = encode(dict(owner=a.me, profile=args.profile, delivery="inbox"))
+        if not path.exists():
+            with path.open("xb") as out:
+                os.fchmod(out.fileno(),0o600)
+                out.write(data)
+        check(not path.is_symlink() and path.read_bytes()==data,"conflicting_grant")
+        return dict(authorized=True)
+    if op == "hermes-gate":
+        return a.hermes_gate()
     if op == "wake-ack":
         return await a.acknowledge(args.code)
     if op == "verify":
@@ -2107,6 +2330,10 @@ if __name__ == "__main__":
     bind.add_argument("--chat")
     sub.add_parser("verify").add_argument("--timeout", type=int, default=0)
     sub.add_parser("host-test")
+    grant = sub.add_parser("hermes-inbox-grant")
+    grant.add_argument("--profile", required=True)
+    grant.add_argument("--account-code", required=True)
+    sub.add_parser("hermes-gate")
     sub.add_parser("wake-ack").add_argument("code")
     sub.add_parser("notices")
     sub.add_parser("updates").add_argument("choice", nargs="?", choices=["on", "off"])

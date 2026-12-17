@@ -290,7 +290,9 @@ def main():
         action="store_true",
         help="skip user service installation and use a background process",
     )
+    parser.add_argument("--hermes-inbox-profile", help="Owner-approved Hermes Web profile ID for Inbox alerts")
     args = parser.parse_args()
+    require(not args.hermes_inbox_profile or not (args.prepare or args.hosted), "Use Inbox only for a new local Hermes installation.")
     os.umask(0o077)
     require(
         sys.version_info >= (3, 10) and sys.platform.startswith(("linux", "darwin")),
@@ -328,6 +330,10 @@ def main():
             "Enrollment stopped. No new listener started. Keep existing keys and check the error above.",
         )
         reply = json.loads(enrolled.stdout)
+        if args.hermes_inbox_profile:
+            subprocess.run([str(home / "im"), "hermes-inbox-grant", "--profile", args.hermes_inbox_profile,
+                            "--account-code", reply["account_code"]], check=True, stdout=subprocess.DEVNULL)
+            checks["post_install"] = "Hermes Inbox scheduled provisioning is automatic. No wait-event. Allow up to 3 minutes and check im verify."
         if args.hosted:
             reply["listener"] = "host-launch-required"
             reply["launch"] = [str(home / "im"), "listen"]
