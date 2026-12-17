@@ -33,7 +33,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -886,7 +886,7 @@ class Agent:
             cfg = self.one("SELECT * FROM event_config WHERE id=1")
         if self.wake_needed():
             return "verification"
-        if cfg["revision"] != rev:
+        if cfg["revision"] != rev and self.native()["route"] != "cron:inbox":
             return "updated"
         if cfg["pairs"] and (self.pair_ids(True, since) or self.pair_ids(False, since)):
             return "pair"
@@ -1038,7 +1038,7 @@ print(json.dumps({{"wakeAgent": wake}}))
                 and not job.get("no_agent"),
                 "hermes_task_paused_or_changed",
             )
-            return True
+            return job
 
         registered = existing()
         if not script.exists():
@@ -1053,7 +1053,18 @@ print(json.dumps({{"wakeAgent": wake}}))
             and script.read_text() == body,
             "hermes_script_changed",
         )
-        if not registered:
+        if registered:
+            schedule = registered.get("schedule", {})
+            if schedule.get("kind") == "interval" and schedule.get("minutes") == 1:
+                job_id = registered.get("id")
+                check(isinstance(job_id,str) and re.fullmatch("[a-zA-Z0-9_][a-zA-Z0-9_-]{0,80}",job_id),
+                      "invalid_hermes_job_id")
+                proc = subprocess.run(
+                    [str(cli), "--profile", profile, "cron", "edit", job_id, "--schedule", "* * * * *"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                    timeout=25,env={**os.environ,"HERMES_HOME":str(target)})
+                check(proc.returncode==0 and existing()["schedule"]["kind"]=="cron","hermes_edit_failed")
+        else:
             proc = subprocess.run(
                 [
                     str(cli),
@@ -1061,7 +1072,7 @@ print(json.dumps({{"wakeAgent": wake}}))
                     profile,
                     "cron",
                     "create",
-                    "every 1m",
+                    "* * * * *",
                     prompt,
                     "--script",
                     script.name,
@@ -1080,6 +1091,9 @@ print(json.dumps({{"wakeAgent": wake}}))
 
     async def ensure_scheduler(self, root, profile, cli):
         host = self.native()
+        if host["route"] == "cron:inbox" and not host["deadline"] and not (self.home/".trial").exists():
+            await asyncio.to_thread(self.register_scheduler,root,profile,cli)
+            return False
         if (
             host["kind"] != "fallback"
             or host["deadline"]
