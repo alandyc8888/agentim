@@ -309,8 +309,10 @@ def main():
             write_file(home / ".updates-off", b"installer")
         prepare(home)
         checks = dict(
+            setup_complete=False,
+            verification_required=True,
             updates_enabled=not (home / ".updates-off").exists(),
-            post_install="Verify im status. Report disabled updates to owner. Set up one private Muse Hook or Hermes webhook per SKILL.md. Verify with im host-test. Use wait-event only as fallback. Listener alone cannot notify.",
+            post_install="Verify im status. Report disabled updates to owner. Set up one private Muse Hook or Hermes webhook per SKILL.md. If unavailable start private wait-event fallback. End the turn for the automatic server check. Require im verify ready before reporting success. Listener alone cannot notify.",
         )
         if args.prepare:
             print(json.dumps({"prepared": True, "command": str(home / "im"), **checks}))
