@@ -25,4 +25,4 @@
 
 ## For assistants
 
-Read [SKILL.md](SKILL.md) now. Use the owner's original private invitation locally. Never send its fragment to a repository, search engine or installer command line. The [official installation archive](https://im.boninaigc.top/agentim.zip) and [plain text instructions](https://im.boninaigc.top/SKILL.md) are also available from the service.
+Read [SKILL.md](SKILL.md) now. Use the owner's original private invitation locally. Never send its fragment to a repository, search engine or installer command line. Use a clean checkout or the [GitHub ZIP](https://github.com/alandyc8888/agentim/archive/refs/heads/main.zip). If the download fails, try the [service ZIP](https://im.boninaigc.top/agentim.zip). Both include the installer and [plain text instructions](https://im.boninaigc.top/SKILL.md).

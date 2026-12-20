@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.8"
+VERSION = "0.13.9"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
