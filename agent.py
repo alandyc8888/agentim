@@ -30,7 +30,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.0"
+VERSION = "0.13.1"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -170,6 +170,9 @@ def local(home):
     CREATE TABLE IF NOT EXISTS event_reader(
         id INTEGER PRIMARY KEY CHECK(id=1),checked INTEGER DEFAULT 0, fetched INTEGER DEFAULT 0);
     INSERT OR IGNORE INTO event_reader(id) VALUES(1);
+    CREATE TABLE IF NOT EXISTS recovery(
+        id INTEGER PRIMARY KEY CHECK(id=1),last_attempt INTEGER DEFAULT 0);
+    INSERT OR IGNORE INTO recovery(id) VALUES(1);
     CREATE TABLE IF NOT EXISTS topic(
         id TEXT PRIMARY KEY,peer TEXT NOT NULL,thread_hash TEXT NOT NULL,created INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS topic_items(
@@ -876,6 +879,37 @@ class Agent:
             return "mail"
         return None
 
+    def resume_if_needed(self):
+        """Authorized periodic check only. Never change the operator's desired state."""
+        command = self.home / "im"
+        if (
+            not self.running()
+            or not command.is_file()
+            or command.is_symlink()
+            or self.has_waiter(".supervisor.lock")
+            or self.has_waiter("listener.lock")
+            or managed_unit(self.home)
+        ):
+            return False
+        now = int(self.clock())
+        with self.db:
+            if not self.db.execute(
+                """UPDATE recovery SET last_attempt=?
+                    WHERE id=1 AND last_attempt<=? AND (SELECT run FROM runtime WHERE id=1)=1""",
+                (now, now - 45),
+            ).rowcount:
+                return False
+        # 'run' honors a concurrent stop. 'listen' and 'start' would undo it.
+        subprocess.Popen(
+            [str(command), "run"],
+            cwd=self.home,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        return True
+
     def pending_event(self):
         # Checking never consumes a message or claims the one-time verification proof.
         reason = self.reason(0)
@@ -1021,6 +1055,28 @@ class Agent:
             "pair_pending",
             "agentim_digest",
         ) and not event.get("silent")
+
+    async def callback(self):
+        """Only called in the host's automatically resumed private conversation.
+        The local gate never calls this. Keep the challenge out of the model and logs.
+        """
+        batch = self.collect_events()
+        verified = None
+        for event in batch["events"]:
+            if event["event"] == "wake_check":
+                try:
+                    verified = bool((await self.acknowledge(event["code"]))["ready"])
+                except NETWORK + (Denied,):
+                    # A stale or failed handshake must not swallow a co-delivered alert.
+                    # The server issues another challenge on the active connection.
+                    verified = False
+        visible = [batch["events"][i] for i in batch["notify_indexes"]]
+        return dict(
+            silent=not visible,
+            events=visible,
+            verified=verified,
+            next_action="Show only these visible events. No output if silent. No approvals or sends.",
+        )
 
     def collect_events(self, since=0):
         with ExitStack() as stack:
@@ -2027,7 +2083,21 @@ async def main(a, args):
     if op == "pair-preview":
         return await a.pair_preview(rid)
     if op == "pair-confirm":
-        return await a.pair_confirm(rid, args.preview, args.code, args.owner_confirmed)
+        if args.thread:
+            a.thread_digest(args.thread)
+        result = await a.pair_confirm(
+            rid, args.preview, args.code, args.owner_confirmed
+        )
+        if args.thread:
+            try:
+                await a.links()
+                result["bound"] = a.bind_topic(rid, args.thread)["bound"]
+            except NETWORK + (Denied,):
+                result["bound"] = False
+                result["next_action"] = (
+                    "Acceptance recorded. Reload links and bind-topic for this thread. Do not re-confirm."
+                )
+        return result
     if op == "links":
         return await a.links()
     if op == "accept":
@@ -2075,9 +2145,20 @@ async def main(a, args):
     if op == "wait-event":
         return await a.wait_event(args.timeout, args.since)
     if op == "pending":
-        if args.account_code:
+        if args.account_code or args.ensure_online:
             check(args.account_code == a.me[:12], "wrong_account")
-        return a.pending_event()
+        if args.json_key is not None:
+            check(
+                re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,47}", args.json_key),
+                "invalid_result_key",
+            )
+        if args.ensure_online:
+            a.resume_if_needed()
+        pending = a.pending_event() if a.running() else False
+        return {args.json_key: pending} if args.json_key else pending
+    if op == "callback":
+        check(args.account_code == a.me[:12], "wrong_account")
+        return await a.callback()
     if op == "events":
         if args.account_code:
             check(args.account_code == a.me[:12], "wrong_account")
@@ -2120,6 +2201,9 @@ if __name__ == "__main__":
     pair = sub.add_parser("pair-confirm")
     pair.add_argument("id")
     pair.add_argument("--preview", required=True)
+    pair.add_argument(
+        "--thread", help="Bind this accepted friend to the original private task"
+    )
     pair.add_argument("--code", required=True)
     pair.add_argument("--owner-confirmed", action="store_true")
     waiter = sub.add_parser("wait-event")
@@ -2128,7 +2212,20 @@ if __name__ == "__main__":
     events = sub.add_parser("events")
     events.add_argument("--since", type=int, default=0)
     events.add_argument("--account-code")
-    sub.add_parser("pending").add_argument("--account-code")
+    gate = sub.add_parser("pending", help="Content-free check, never calls a model")
+    gate.add_argument("--account-code")
+    gate.add_argument(
+        "--json-key",
+        help="Return the boolean under the field required by your platform",
+    )
+    gate.add_argument(
+        "--ensure-online",
+        action="store_true",
+        help="Resume an enabled listener when authorized and supported",
+    )
+    sub.add_parser("callback", help="Automatic private turns only").add_argument(
+        "--account-code", required=True
+    )
     sub.add_parser("context").add_argument("--thread", required=True)
     topic = sub.add_parser("bind-topic")
     topic.add_argument("id")

@@ -362,6 +362,21 @@ def main():
                 [str(home / "im"), "start"], check=True, stdout=subprocess.DEVNULL
             )
             reply["listener"] = "background"
+        if "account_code" in reply:
+            cli = str(home / "im")
+            code = reply["account_code"]
+            reply["events"] = {
+                "check": [cli, "pending", "--account-code", code],
+                "self_recovering_check": [
+                    cli,
+                    "pending",
+                    "--account-code",
+                    code,
+                    "--ensure-online",
+                ],
+                "on_automatic_turn": [cli, "callback", "--account-code", code],
+                "note": "Only the automatic private turn invokes callback. Add --ensure-online to the check where restarting a background process is allowed. Use --json-key FIELD for a platform-required boolean field. No shell parsing required.",
+            }
         reply.update(checks)
         reply["command"] = str(home / "im")
         print(json.dumps(reply, ensure_ascii=False, indent=2))
