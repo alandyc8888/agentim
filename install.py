@@ -336,7 +336,7 @@ def main():
             setup_complete=False,
             verification_required=True,
             updates_enabled=not (home / ".updates-off").exists(),
-            post_install="Give the owner their private activation URL and account code. Finish private event delivery per the installed SKILL.md now. Keep one connection and one event reader. End this turn. Only an automatic turn can verify delivery.",
+            post_install="Enroll if only prepared. Start the listener. Register a durable private check using events in the enrollment result. Run its after_registration command for the activation link. Do not wait for email before setting up alerts.",
         )
         if args.prepare:
             print(json.dumps({"prepared": True, "command": str(home / "im"), **checks}))
@@ -362,21 +362,6 @@ def main():
                 [str(home / "im"), "start"], check=True, stdout=subprocess.DEVNULL
             )
             reply["listener"] = "background"
-        if "account_code" in reply:
-            cli = str(home / "im")
-            code = reply["account_code"]
-            reply["events"] = {
-                "check": [cli, "pending", "--account-code", code],
-                "self_recovering_check": [
-                    cli,
-                    "pending",
-                    "--account-code",
-                    code,
-                    "--ensure-online",
-                ],
-                "on_automatic_turn": [cli, "callback", "--account-code", code],
-                "note": "Only the automatic private turn invokes callback. Add --ensure-online to the check where restarting a background process is allowed. Use --json-key FIELD for a platform-required boolean field. No shell parsing required.",
-            }
         reply.update(checks)
         reply["command"] = str(home / "im")
         print(json.dumps(reply, ensure_ascii=False, indent=2))
