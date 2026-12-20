@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.3"
+VERSION = "0.13.4"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -204,6 +204,8 @@ def local(home):
         invite_ref TEXT PRIMARY KEY,thread_hash TEXT NOT NULL,expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS preview_topics(
         id TEXT PRIMARY KEY,preview TEXT NOT NULL,thread_hash TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS pending_topics(
+        id TEXT PRIMARY KEY,code TEXT NOT NULL,thread_hash TEXT NOT NULL,expires INTEGER NOT NULL);
     CREATE TRIGGER IF NOT EXISTS forget_preview_topic AFTER DELETE ON pair_previews
         BEGIN DELETE FROM preview_topics WHERE id=OLD.id; END;
     CREATE TABLE IF NOT EXISTS context_read(
@@ -644,6 +646,7 @@ class Agent:
             self.db.execute("DELETE FROM notices WHERE id=?", (rid,))
             self.db.execute("DELETE FROM pending_pairs WHERE id=?", (rid,))
             self.db.execute("DELETE FROM pair_previews WHERE id=?", (rid,))
+            self.db.execute("DELETE FROM pending_topics WHERE id=?", (rid,))
             self.db.execute("DELETE FROM pins WHERE id=?", (rid,))
             self.db.execute(
                 "DELETE FROM outbox WHERE id=? AND status IN ('draft','queued')", (rid,)
@@ -707,6 +710,7 @@ class Agent:
                 )
             self.sync_labels(links)
             if self.managed:
+                self.recover_topics(current)
                 self.db.execute("DELETE FROM pending_pairs")
                 self.db.executemany(
                     "INSERT INTO pending_pairs VALUES(?,?,?)",
@@ -1086,6 +1090,37 @@ class Agent:
     def bind_topic(self, rid, key, replace=False):
         return self.bind_hash(rid, self.thread_digest(key), replace)
 
+    def stage_topic(self, rid, pairing_code, digest):
+        # Preserve only a local routing hint across the network round trip.
+        # It contains no grant and cannot authorize an acceptance or a send.
+        with self.db:
+            self.db.execute(
+                "INSERT OR REPLACE INTO pending_topics VALUES(?,?,?,?)",
+                (rid, pairing_code, digest, int(self.clock()) + TTL),
+            )
+
+    def recover_topics(self, current):
+        # Run inside the links transaction. A server-confirmed acceptance and
+        # the matching local pin are both needed before the first message.
+        now = int(self.clock())
+        for item in self.db.execute("SELECT * FROM pending_topics").fetchall():
+            rid = item["id"]
+            link = current.get(rid)
+            if (
+                link
+                and item["expires"] > now
+                and code(rid, self.me, link["peer"]) == item["code"]
+            ):
+                if not link["accepted"]:
+                    continue
+                self.db.execute(
+                    """INSERT OR IGNORE INTO topic
+                    SELECT id,peer,?,? FROM pins
+                    WHERE id=? AND peer=? AND NOT EXISTS(SELECT 1 FROM muted WHERE id=?)""",
+                    (item["thread_hash"], now, rid, link["peer"], rid),
+                )
+            self.db.execute("DELETE FROM pending_topics WHERE id=?", (rid,))
+
     def bind_hash(self, rid, digest, replace=False):
         check(re.fullmatch("[0-9a-f]{64}", digest), "invalid_thread")
         with self.db:
@@ -1385,19 +1420,22 @@ class Agent:
             expires=data["expires"],
             confirmation=data["confirmation"],
         )
-        if data["confirmation"] == "web":
-            return dict(
-                **result,
-                confirm_at=self.owner_link(data["login"]),
-                next_action="Private chat confirmation is off. Only the owner may use this web page.",
-            )
-        check(data["confirmation"] == "owner_chat", "invalid_confirmation")
-        ref = secrets.token_hex(16)
         origin = self.one(
             "SELECT thread_hash FROM invite_topics WHERE invite_ref=? AND expires>?",
             data.get("invite_ref"),
             int(self.clock()),
         )
+        if data["confirmation"] == "web":
+            if origin:
+                self.stage_topic(rid, result["code"], origin[0])
+            return dict(
+                **result,
+                original_private_task=bool(origin),
+                confirm_at=self.owner_link(data["login"]),
+                next_action="Private chat confirmation is off. Only the owner may use this web page.",
+            )
+        check(data["confirmation"] == "owner_chat", "invalid_confirmation")
+        ref = secrets.token_hex(16)
         with self.db:
             self.db.execute("DELETE FROM preview_topics WHERE id=?", (rid,))
             self.db.execute(
@@ -1414,33 +1452,67 @@ class Agent:
             original_private_task=bool(origin),
             deadline=data["deadline"],
             choices=["暂不添加", "配对码一致，确认添加"],
-            next_action="Show both account codes, peer name and full code. Ask the owner to compare independently. Offer native choices. Explain that a linked private plan can use future messages. Only after this owner confirms use im pair-confirm RID --preview REF --code CODE --owner-confirmed. If no plan is linked, append --thread LOCAL_ID in the original private task only. Never auto-accept or bind an alert conversation.",
+            next_action="Show both account codes, peer name and full code. Ask the owner to compare independently. Offer native choices if supported. For a read-only notice, direct the owner back to the original private conversation to decide. Never promise a button that is not present. A linked plan can use new messages. Only after this owner confirms use im pair-confirm RID --preview REF --code CODE --owner-confirmed. If no plan is linked, append --thread LOCAL_ID in the original private task only. Never auto-accept or bind an alert conversation.",
         )
 
-    async def pair_confirm(self, rid, ref, matched, confirmed):
+    async def pair_confirm(self, rid, ref, matched, confirmed, thread=None):
         check(confirmed is True, "owner_confirmation_required")
         item = self.one(
             "SELECT * FROM pair_previews WHERE id=? AND preview=?", rid, ref
         )
         check(item and item["deadline"] > self.clock(), "pair_preview_expired")
         check(matched == item["code"], "check_pairing_code")
-        result = await self.rpc(
-            "pair_confirm",
-            id=rid,
-            ticket=item["ticket"],
-            deadline=item["deadline"],
-            code=matched,
-            owner_confirmed=True,
+        origin = self.one(
+            "SELECT thread_hash FROM preview_topics WHERE id=? AND preview=?", rid, ref
         )
+        digest = (
+            origin[0] if origin else (self.thread_digest(thread) if thread else None)
+        )
+        if digest:
+            self.stage_topic(rid, matched, digest)
+        try:
+            result = await self.rpc(
+                "pair_confirm",
+                id=rid,
+                ticket=item["ticket"],
+                deadline=item["deadline"],
+                code=matched,
+                owner_confirmed=True,
+            )
+        except Denied:
+            # A refusal differs from an unknown outcome on a broken connection.
+            with self.db:
+                self.db.execute(
+                    "DELETE FROM pending_topics WHERE id=? AND thread_hash=?",
+                    (rid, digest),
+                )
+            raise
         with self.db:
             self.db.execute("DELETE FROM pair_previews WHERE id=?", (rid,))
             self.db.execute("DELETE FROM pending_pairs WHERE id=?", (rid,))
-        return dict(
+        answer = dict(
             id=rid,
             accepted=result["accepted"],
             active=result["active"],
             next_action="Check im links, then use im bind-topic RID --thread LOCAL_ID in the original private conversation. Only active means both owners confirmed.",
         )
+        if digest:
+            try:
+                await self.links()
+            except NETWORK + (Denied,):
+                # Background link sync can finish this even if the CLI disconnects.
+                pass
+            answer["bound"] = bool(
+                self.one(
+                    "SELECT 1 FROM topic WHERE id=? AND thread_hash=?", rid, digest
+                )
+            )
+            answer["next_action"] = (
+                "Keep the original private plan. Before continuing it, read im context --thread LOCAL_ID. An alert thread must not change the binding."
+                if answer["bound"]
+                else "Accepted. Normal link sync checks the original plan automatically. Do not confirm again or bind this notification conversation."
+            )
+        return answer
 
     async def accept(self, rid, matched):
         link = next((x for x in await self.links() if x["id"] == rid), None)
@@ -1933,7 +2005,12 @@ class Agent:
                 for r in self.db.execute("""SELECT id,max(received) AS latest FROM inbox
               WHERE id NOT IN (SELECT id FROM muted) GROUP BY id ORDER BY latest DESC LIMIT 100""")
             ]
-            return {"counts": counts, "latest": latest}
+            route = self.one("SELECT destination FROM delivery_setup WHERE id=1")
+            return {
+                "counts": counts,
+                "latest": latest,
+                "alert_destination": route[0] if route else None,
+            }
         self.pin(rid)
         muted = bool(self.one("SELECT 1 FROM muted WHERE id=?", rid))
         messages = self.inbox(muted, peer=rid, max_bytes=12500)["untrusted_messages"][
@@ -1958,6 +2035,13 @@ class Agent:
             "drafts": drafts,
             "sent": sent,
             "muted": muted,
+            "linked_plan": bool(
+                self.one(
+                    """SELECT 1 FROM topic t JOIN pins p ON p.id=t.id AND p.peer=t.peer
+                    WHERE t.id=? AND p.active""",
+                    rid,
+                )
+            ),
             "can_revise": True,
         }
         while len(encode(result)) > 49000 and messages:
@@ -2294,32 +2378,9 @@ async def main(a, args):
     if op == "pair-preview":
         return await a.pair_preview(rid)
     if op == "pair-confirm":
-        origin = a.one(
-            "SELECT thread_hash FROM preview_topics WHERE id=? AND preview=?",
-            rid,
-            args.preview,
+        return await a.pair_confirm(
+            rid, args.preview, args.code, args.owner_confirmed, args.thread
         )
-        digest = (
-            origin[0]
-            if origin
-            else (a.thread_digest(args.thread) if args.thread else None)
-        )
-        result = await a.pair_confirm(
-            rid, args.preview, args.code, args.owner_confirmed
-        )
-        if digest:
-            try:
-                await a.links()
-                result["bound"] = a.bind_hash(rid, digest)["bound"]
-                result["next_action"] = (
-                    "Keep the original private plan. Before continuing it, read im context --thread LOCAL_ID. An alert thread must not change the binding."
-                )
-            except NETWORK + (Denied,):
-                result["bound"] = False
-                result["next_action"] = (
-                    "Acceptance recorded. Reload links and bind-topic for this thread. Do not re-confirm."
-                )
-        return result
     if op == "links":
         return await a.links()
     if op == "accept":
