@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.7"
+VERSION = "0.13.8"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -97,6 +97,43 @@ class Denied(Exception):
 def check(condition, reason="invalid"):
     if not condition:
         raise Denied(reason)
+
+
+def invitation_token(base, link):
+    for prefix in (
+        base + "/alpha/#",
+        base + "/join/#",
+        REPO + "#join-",
+        REPO + "/#join-",
+    ):
+        if link.startswith(prefix) and re.fullmatch(
+            "[0-9a-f]{64}", link[len(prefix) :]
+        ):
+            return link[len(prefix) :]
+    raise Denied("need_complete_invitation_with_fragment")
+
+
+def read_enrollment_link(base):
+    """A host's background runner may close stdin before the first read."""
+    try:
+        if sys.stdin is None or sys.stdin.closed:
+            raise EOFError
+        line = (
+            getpass.getpass("Invitation: ")
+            if sys.stdin.isatty()
+            else sys.stdin.readline(4097)
+        )
+    except (EOFError, OSError, UnicodeError):
+        line = ""
+    check(
+        line.strip(),
+        "invitation_input_missing: No invitation submitted. Retry in the same profile "
+        "with the original link on private stdin or a private interactive terminal. "
+        "Only the listener needs to stay in the background. Never put the link in arguments.",
+    )
+    link = line.strip()
+    invitation_token(base, link)
+    return link
 
 
 def encode(obj):
@@ -461,17 +498,7 @@ class Agent:
             del self.pending[request_id]
 
     def invitation(self, link):
-        for prefix in (
-            self.base + "/alpha/#",
-            self.base + "/join/#",
-            REPO + "#join-",
-            REPO + "/#join-",
-        ):
-            if link.startswith(prefix) and re.fullmatch(
-                "[0-9a-f]{64}", link[len(prefix) :]
-            ):
-                return link[len(prefix) :]
-        raise Denied("need_complete_invitation_with_fragment")
+        return invitation_token(self.base, link)
 
     def owner_link(self, login):
         check(re.fullmatch("[a-f0-9]{64}", login))
@@ -2283,7 +2310,7 @@ def confirm(action, preview):
     )
 
 
-async def main(a, args):
+async def main(a, args, *, enrollment_link=None):
     op, rid = args.command, getattr(args, "id", None)
     if op in ("run", "listen"):
         if op == "listen":
@@ -2312,10 +2339,8 @@ async def main(a, args):
         )
     if op == "enroll":
         check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
-        private_link = (
-            getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
-        )
-        response = await a.enroll(private_link.strip(), args.thread)
+        private_link = enrollment_link or read_enrollment_link(a.base)
+        response = await a.enroll(private_link, args.thread)
         if args.foreground_service and not response["registered"]:
             response.update(
                 listener="host-launch-required", launch=[str(a.home / "im"), "listen"]
@@ -2699,13 +2724,40 @@ if __name__ == "__main__":
             and os.environ.get("AGENTIM_SUPERVISED") == "1"
         ):
             UPDATER = runpy.run_path(str(HOME / "updater.py"))
+        # Opening a fresh account creates its key and database. A diagnostic
+        # check or missing private input must not leave a half-created identity.
+        enrollment_link = None
+        if (
+            args.command in ("status", "enroll")
+            and not os.path.lexists(HOME / "private.key")
+            and not os.path.lexists(HOME / "agent.db")
+        ):
+            check_profile_context(HOME)
+            if args.command == "status":
+                print(
+                    json.dumps(
+                        dict(
+                            client_version=VERSION,
+                            account_code=None,
+                            registered=False,
+                            setup_complete=False,
+                            listener_running=False,
+                            next_action="No identity yet. Use im enroll with the original link on private stdin. Follow SKILL.md.",
+                        )
+                    )
+                )
+                raise SystemExit(0)
+            check(args.device is None, "device_not_found")
+            if args.thread is not None:
+                Agent.thread_digest(args.thread)
+            enrollment_link = read_enrollment_link(BASE)
         agent = Agent(
             HOME,
             enrolling=args.command == "enroll",
             device=getattr(args, "device", None),
         )
         with closing(agent.db):
-            result = asyncio.run(main(agent, args))
+            result = asyncio.run(main(agent, args, enrollment_link=enrollment_link))
             if isinstance(result, dict) and args.command in (
                 "enroll",
                 "draft",

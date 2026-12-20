@@ -257,10 +257,21 @@ def user_service(home, profile):
 
 
 def read_invite():
-    data = (
-        getpass.getpass("Full invitation: ")
-        if sys.stdin.isatty()
-        else sys.stdin.read(4097)
+    try:
+        if sys.stdin is None or sys.stdin.closed:
+            raise EOFError
+        data = (
+            getpass.getpass("Full invitation: ")
+            if sys.stdin.isatty()
+            else sys.stdin.read(4097)
+        )
+    except (EOFError, OSError, UnicodeError):
+        data = ""
+    require(
+        data.strip(),
+        "invitation_input_missing: No invitation submitted. Retry this installation "
+        "using the original invitation on private stdin or a private interactive terminal. "
+        "Never put the link in arguments.",
     )
     prefixes = (REPO + "#join-", REPO + "/#join-", BASE + "/join/#", BASE + "/alpha/#")
     matches = []
@@ -275,7 +286,7 @@ def read_invite():
         )
     require(
         len(data) <= 4096 and len(set(matches)) == 1,
-        "Need one full private Agent IM invitation, including its # fragment. Ask the owner privately.",
+        "Need exactly one complete invitation with its # fragment. Check the original private message first.",
     )
     return matches[0]
 
