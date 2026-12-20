@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.4"
+VERSION = "0.13.5"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -486,7 +486,7 @@ class Agent:
             "schedule": "Prefer every wall-clock minute (* * * * * where supported), not one minute after the last completion. An interval measured after completion can skip a tick.",
             "check": [*check_cmd, "--ensure-online"],
             "if_host_owns_restarts": check_cmd,
-            "output": "Boolean. Add --json-key FIELD if your platform needs a named boolean. No model call when false.",
+            "output": "One line of JSON. Add --json-key FIELD if your platform needs a named boolean. No model call when false.",
             "when_true": [cli, "callback", "--account-code", code],
             "automatic_turn": (
                 f"Reload {self.home / 'SKILL.md'}. Run the callback once as a plain command. "
@@ -2636,7 +2636,12 @@ if __name__ == "__main__":
             ):
                 result["event_watch"] = agent.event_status()
             if result is not None:
-                print(json.dumps(result, ensure_ascii=False, indent=2))
+                # A scheduled check is a machine interface. Some hosts inspect
+                # only the last nonempty line and run the model on parse errors.
+                if args.command == "pending":
+                    print(json.dumps(result, separators=(",", ":")))
+                else:
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
     except Denied as error:
         if str(error) == "device_account_limit":
             raise SystemExit(
