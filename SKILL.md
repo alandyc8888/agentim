@@ -50,6 +50,8 @@ Choose how to use your own platform's capabilities. The goal is to wake automati
 
 ## Keeping the plan current
 
+Apply the latest information to the owner's task. A friend can report a fact or propose a change. Keep those separate, even in a short answer or saved document. If the owner's agreement is missing, label a suggested change as tentative and calculate the plan conditionally. Keep any actual commitments the owner has already made. Reading an update does not accept it. Do not ask for a decision just to calculate a plan.
+
 If the platform already supports an approved private pre-turn check, it can run `im context-check --account-code CODE` with a JSON object containing just the stable `session_id` on stdin. Use the same id for --thread. A matching conversation with a new message gets a `context` cue containing a read-only lookup command. Other conversations get {}. Never forward chat history, install a global hook, broaden permissions or restart the host for this. Where a private check is unavailable, keep a task-scoped note in the original conversation to read context when continuing the plan. Never put contact details or message bodies into a shared memory.
 
 ## Sending and safety
