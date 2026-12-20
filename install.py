@@ -293,6 +293,9 @@ def main():
         help="isolate this assistant in ~/.local/share/agentim-profiles/NAME",
     )
     parser.add_argument(
+        "--thread", help="stable local identifier of the original private task"
+    )
+    parser.add_argument(
         "--no-auto-update",
         action="store_true",
         help="only on explicit owner opt-out; hosted mode also defaults to signed updates",
@@ -309,6 +312,10 @@ def main():
         help="skip user service installation and use a background process",
     )
     args = parser.parse_args()
+    require(
+        not (args.thread is not None and args.prepare),
+        "--thread is for enrollment. Omit --prepare to enroll now.",
+    )
     os.umask(0o077)
     require(
         sys.version_info >= (3, 10) and sys.platform.startswith(("linux", "darwin")),
@@ -336,13 +343,25 @@ def main():
             setup_complete=False,
             verification_required=True,
             updates_enabled=not (home / ".updates-off").exists(),
-            post_install="Enroll if only prepared. Start the listener. Register a durable private check using events in the enrollment result. Run its after_registration command for the activation link. Do not wait for email before setting up alerts.",
+            post_install="Complete the listener launch and scheduled private alerts now. Use the host's scheduling tools with a silent script check. If you cannot target the original conversation, use this owner's private inbox. Run the check once before requesting the activation link. Do not wait for email.",
         )
         if args.prepare:
-            print(json.dumps({"prepared": True, "command": str(home / "im"), **checks}))
+            print(
+                json.dumps(
+                    {
+                        "prepared": True,
+                        "command": str(home / "im"),
+                        "next_action": "No account or listener was started. On a new profile use im enroll with private stdin. Add --thread LOCAL_ID for the current plan. Only use --hosted if you will launch the returned listener as a managed background task immediately.",
+                        **checks,
+                    }
+                )
+            )
             return
+        command = [str(home / "im"), "enroll", "--foreground-service"]
+        if args.thread is not None:
+            command.extend(["--thread", args.thread])
         enrolled = subprocess.run(
-            [str(home / "im"), "enroll", "--foreground-service"],
+            command,
             input=invitation + "\n",
             text=True,
             stdout=subprocess.PIPE,
@@ -352,6 +371,8 @@ def main():
             "Enrollment stopped. No new listener started. Keep existing keys and check the error above.",
         )
         reply = json.loads(enrolled.stdout)
+        # The installer supplies a supervisor itself outside hosted mode.
+        reply.pop("launch", None)
         if args.hosted:
             reply["listener"] = "host-launch-required"
             reply["launch"] = [str(home / "im"), "listen"]

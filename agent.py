@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.5"
+VERSION = "0.13.6"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -481,12 +481,14 @@ class Agent:
         cli, code = str(self.home / "im"), self.me[:12]
         check_cmd = [cli, "pending", "--account-code", code]
         return {
-            "required_now": "Register one recurring private check BEFORE giving the owner their activation link. The listener alone cannot send alerts.",
+            "required_now": "In this turn, start the listener, register one private recurring check, then run the check once before activation. Do not wait for email or a return visit.",
+            "find_route": "Look for your native scheduled tasks with a non-model script check and private delivery. If you cannot resume this exact chat, use this same owner's private inbox. A missing chat ID does not prevent inbox delivery.",
             "interval_seconds": 60,
             "schedule": "Prefer every wall-clock minute (* * * * * where supported), not one minute after the last completion. An interval measured after completion can skip a tick.",
             "check": [*check_cmd, "--ensure-online"],
             "if_host_owns_restarts": check_cmd,
             "output": "One line of JSON. Add --json-key FIELD if your platform needs a named boolean. No model call when false.",
+            "preflight": "Run the registered check command once now, even before email. False is normal. Do not run the callback yourself. If blocked, inspect your supported background and scheduling tools, then retry activation on this account.",
             "when_true": [cli, "callback", "--account-code", code],
             "automatic_turn": (
                 f"Reload {self.home / 'SKILL.md'}. Run the callback once as a plain command. "
@@ -539,16 +541,24 @@ class Agent:
             os.fsync(f.fileno())
         os.replace(f.name, self.home / ".activation")
 
-    def activation(self, account, destination, task, thread=None):
+    def activation(
+        self, account, destination, task, thread=None, *, manual_reason=None
+    ):
         check(account == self.me[:12], "wrong_account")
         check(self.one("SELECT pending FROM enrollment")[0], "no_pending_activation")
         check(destination in ("thread", "inbox", "unavailable"), "invalid_destination")
         if destination == "unavailable":
             check(not task, "unexpected_task")
+            check(
+                manual_reason in ("unsupported-host", "owner-declined"),
+                "register_private_reader_first",
+            )
             ref = None
         else:
+            check(manual_reason is None, "unexpected_manual_reason")
             check(
-                task and task != "REGISTERED_TASK_ID", "register_private_reader_first"
+                task and task not in {"REGISTERED_TASK_ID", "TASK"},
+                "register_private_reader_first: register a private recurring check before email. Use your private inbox if exact chat delivery is unavailable.",
             )
             ref = self.thread_digest(task)
         path = self.home / ".activation"
@@ -570,6 +580,18 @@ class Agent:
         if expires <= self.clock():
             path.unlink(missing_ok=True)
             raise Denied("activation_expired")
+        # Enabling a listener is not the same as starting it. A host-managed
+        # enrollment may have returned the launch command with no process yet.
+        if manual_reason != "owner-declined":
+            check(
+                self.running() and self.has_waiter("listener.lock"),
+                f"listener_not_running: start {self.home / 'im'} listen as a supported background task. Run the scheduled check once, then retry activation. Do not enroll again or wait for email.",
+            )
+        if ref:
+            check(
+                self.recent_check(),
+                f"test_private_check_first: run your registered check ({self.home / 'im'} pending --account-code {account} with your check flags) once now. False is normal. Retry activation without calling callback.",
+            )
         if thread and origin:
             self.remember_invitation(
                 origin[0], self.thread_digest(thread), expires + TTL
@@ -587,7 +609,7 @@ class Agent:
             destination=destination,
             verified=False,
             next_action=(
-                "Privately give the clickable link and account code. Disclose that automatic alerts are unavailable."
+                "Disclose that this is manual only. Privately give the clickable link and account code. Never claim automatic delivery or ask the owner to debug or report activation."
                 if destination == "unavailable"
                 else "Privately give the clickable link, account code and alert destination. End this turn. Do not ask the owner to report activation. Only an automatic turn can verify delivery."
             ),
@@ -603,6 +625,8 @@ class Agent:
             self.db.execute(
                 "UPDATE enrollment SET pending=?", (not result["registered"],)
             )
+            if not result["registered"]:
+                self.db.execute("UPDATE event_reader SET checked=0 WHERE id=1")
         if result["registered"]:
             return dict(
                 registered=True,
@@ -615,7 +639,7 @@ class Agent:
         return dict(
             registered=False,
             **owner_codes(self.me, result),
-            next_action="Start the connection, register private event delivery now, then run the after_registration command to get the activation URL.",
+            next_action="Finish the events plan now, even if the owner has not verified email. Start the listener, register a private recurring task, run its check once and use after_registration for the activation link.",
             events=self.delivery_plan(),
             expires=result["expires"],
         )
@@ -840,12 +864,12 @@ class Agent:
             (secrets.token_hex(16), state),
         )
 
-    def reader_active(self):
+    def recent_check(self):
         checked = self.one("SELECT checked FROM event_reader WHERE id=1")[0]
-        return bool(
-            (checked and 0 <= self.clock() - checked < 155)
-            or self.has_waiter(".event-watcher.lock")
-        )
+        return bool(checked and 0 <= self.clock() - checked < 155)
+
+    def reader_active(self):
+        return self.recent_check() or self.has_waiter(".event-watcher.lock")
 
     def report_wake(self):
         row = self.verification()
@@ -2180,7 +2204,7 @@ class Agent:
                 await asyncio.gather(task, return_exceptions=True)
 
     async def run(self):
-        with (HOME / "listener.lock").open("a") as lock:
+        with (self.home / "listener.lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -2250,13 +2274,23 @@ async def main(a, args):
     if op == "device":
         return owner_codes(a.me, await a.rpc("device_info"))
     if op == "activation":
-        return a.activation(args.account_code, args.delivery, args.task_id, args.thread)
+        return a.activation(
+            args.account_code,
+            args.delivery or "unavailable",
+            args.task_id,
+            args.thread,
+            manual_reason=args.manual_only,
+        )
     if op == "enroll":
         check(HOME.stat().st_mode & 0o077 == 0, "use_private_directory_0700")
         private_link = (
             getpass.getpass("Invitation: ") if sys.stdin.isatty() else input()
         )
         response = await a.enroll(private_link.strip(), args.thread)
+        if args.foreground_service and not response["registered"]:
+            response.update(
+                listener="host-launch-required", launch=[str(a.home / "im"), "listen"]
+            )
         op = "start"
     if op in ("setup", "request-code", "accept", "confirm") and a.managed:
         raise Denied("use_owner_browser")
@@ -2325,6 +2359,7 @@ async def main(a, args):
             device_id=installation_id(device_key)[:16] if device_key else None,
             client_version=VERSION,
             setup_complete=a.health()["ready"],
+            listener_running=bool(row["run"] and a.has_waiter("listener.lock")),
             event_watch=a.event_status(),
             incoming_watcher=a.pair_watch_status(),
             updates_disabled_via=disabled_via(HOME),
@@ -2483,8 +2518,16 @@ if __name__ == "__main__":
     )
     activation.add_argument("--account-code", required=True)
     activation.add_argument("--thread", help="Original private task, kept locally")
-    activation.add_argument(
-        "--delivery", choices=["thread", "inbox", "unavailable"], required=True
+    route = activation.add_mutually_exclusive_group(required=True)
+    route.add_argument(
+        "--delivery",
+        choices=["thread", "inbox"],
+        help="use the owner's private inbox if exact thread delivery is unavailable",
+    )
+    route.add_argument(
+        "--manual-only",
+        choices=["unsupported-host", "owner-declined"],
+        help="only when the platform has no durable private reader or its owner refused one. Never defer setup until email.",
     )
     activation.add_argument(
         "--task-id", help="Identifier or unique name of the registered private check"
