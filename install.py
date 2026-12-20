@@ -354,7 +354,7 @@ def main():
             setup_complete=False,
             verification_required=True,
             updates_enabled=not (home / ".updates-off").exists(),
-            post_install="Complete the listener launch and scheduled private alerts now. Use the host's scheduling tools with a silent script check. If you cannot target the original conversation, use this owner's private inbox. Run the check once before requesting the activation link. Do not wait for email.",
+            post_install="Complete the listener and private alerts now. Prefer the documented private inbox of this profile. Never build a delivery target from a chat ID. Read back the saved task and run its silent check before requesting the activation link. Keep the original plan separate from notification delivery.",
         )
         if args.prepare:
             print(
