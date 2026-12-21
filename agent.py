@@ -31,7 +31,7 @@ from websockets.exceptions import WebSocketException
 
 BASE = "https://im.boninaigc.top"
 HOME = Path(__file__).resolve().parent
-VERSION = "0.13.12"
+VERSION = "0.14.0"
 PROTOCOL = 1
 CAPABILITIES = [
     "chat_confirmation",
@@ -81,7 +81,8 @@ def update_info():
     return dict(
         version=VERSION,
         protocol=PROTOCOL,
-        capabilities=CAPABILITIES + (["signed_updates_v1"] if UPDATER else []),
+        capabilities=CAPABILITIES + (["signed_updates_v2"] if UPDATER else []),
+        trust=UPDATER["trust_id"](HOME) if UPDATER else None,
         **info,
     )
 
@@ -284,7 +285,7 @@ def local(home):
     return db
 
 
-def check_profile_context(home, enrolling=False):
+def check_profile_context(home, enrolling=False, *, reinstall=False):
     """Guard against inherited command paths in hosts with scoped home directories.
     Store only digests. A supervised process can run outside the interactive environment.
     Separate untrusted principals with OS permissions, not application profiles.
@@ -314,10 +315,10 @@ def check_profile_context(home, enrolling=False):
         and len(value) < 4096
     }
     if (
-        enrolling
+        (enrolling or reinstall)
         and homes
         and not marker.exists()
-        and not (home / "private.key").exists()
+        and (reinstall or not (home / "private.key").exists())
     ):
         with tempfile.NamedTemporaryFile(dir=home, delete=False) as f:
             f.write(encode(homes))
@@ -812,6 +813,8 @@ class Agent:
             row["muted"] = bool(self.one("SELECT 1 FROM muted WHERE id=?", row["id"]))
             row["pinned"] = bool(self.one("SELECT 1 FROM pins WHERE id=?", row["id"]))
         if self.listener and UPDATER:
+            if "policy" in response:
+                await asyncio.to_thread(UPDATER["learn"], HOME, response["policy"])
             if not self.version_reported:
                 UPDATER["atomic"](HOME / ".running-version", VERSION.encode())
                 self.version_reported = True
@@ -2546,6 +2549,18 @@ async def main(a, args, *, enrollment_link=None):
         return owner_codes(a.me, await a.rpc("bind_device"))
     if op == "device":
         return owner_codes(a.me, await a.rpc("device_info"))
+    if op == "reader":
+        check(a.me[:12] == args.account_code, "wrong_account")
+        check(not a.one("SELECT pending FROM enrollment")[0], "activation_required")
+        check(bool(args.native_thread) == (args.delivery == "thread"), "private_target_required")
+        check(args.task_id not in ("TASK", "REGISTERED_TASK_ID"), "registered_task_required")
+        check(a.running() and a.has_waiter("listener.lock") and a.recent_check(), "check_reader_first")
+        with a.db:
+            a.db.execute(
+                "INSERT OR REPLACE INTO delivery_setup VALUES(1,?,?,?)",
+                (args.delivery, a.thread_digest(args.task_id), int(a.clock())),
+            )
+        return dict(recorded=True, verified=a.health()["ready"])
     if op == "activation":
         return a.activation(
             args.account_code,
@@ -2817,6 +2832,11 @@ if __name__ == "__main__":
     activation.add_argument(
         "--task-id", help="Identifier or unique name of the registered private check"
     )
+    reader = sub.add_parser("reader", help="Record the checked private route for an existing account")
+    reader.add_argument("--account-code", required=True)
+    reader.add_argument("--task-id", required=True)
+    reader.add_argument("--delivery", choices=["thread", "inbox"], required=True)
+    reader.add_argument("--native-thread", action="store_true")
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--muted", action="store_true")
     inbox.add_argument("--peer", help="verified relationship ID")

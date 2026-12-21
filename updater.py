@@ -18,9 +18,11 @@ import zipfile
 
 from nacl.signing import VerifyKey
 
-PIN = "5af8e9d923eb875ad5f509de6b9200d8404a95b21017e1e5410a21144fd41859"
+PIN = "7085a7105f06ca3e4cc09f3113fab97a1b445e02a304ef5ade2b319fc1ff6e5f"
 FILES = ("SKILL.md", "agents/openai.yaml", "agent.py")
-DOMAIN = b"agentim-update/v1:"
+DOMAIN = b"agentim-update/v2:"
+TRUST_DOMAIN = b"agentim-release-authority/v1:"
+DAY = 86400
 HOME = Path(__file__).resolve().parent
 LIMIT = 240000
 
@@ -74,15 +76,90 @@ def metadata(code):
     }
 
 
-def validate(home, offer, me):
+def verified_policy(envelope):
+    """The offline root authorizes one release key, or none in an emergency."""
+    check(isinstance(envelope, dict) and set(envelope) == {"body", "signature"})
+    body = envelope["body"]
+    check(isinstance(body, dict) and set(body) == {"serial", "key", "issued", "expires"})
+    check(re.fullmatch("[a-f0-9]{128}", envelope["signature"]))
+    VerifyKey(bytes.fromhex(PIN)).verify(
+        TRUST_DOMAIN + packed(body), bytes.fromhex(envelope["signature"])
+    )
+    check(all(type(body[n]) is int for n in ("serial", "issued", "expires")))
+    check(1 <= body["serial"] < 2**53)
+    check(0 < body["issued"] < body["expires"] <= body["issued"] + 366 * DAY)
+    key = body["key"]
+    check(key is None or (re.fullmatch("[a-f0-9]{64}", key) and key != PIN))
+    return body
+
+
+def remember(home, policy, *, initial=False):
+    # The counter survives failed trials, opt-outs and reinstalls. Even an expired
+    # revocation advances the floor. It can never authorize a package.
+    body = verified_policy(policy)
+    check(body["issued"] <= time.time() + 300)
+    path = home / ".release-trust"
+    with (home / ".trust.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        check(not path.is_symlink())
+        if path.exists():
+            prior = json.loads(path.read_bytes())
+            previous = verified_policy(prior)
+            if previous["serial"] == body["serial"]:
+                check(prior == policy)
+                return body
+            check(body["serial"] > previous["serial"])
+        else:
+            check(initial)
+        atomic(path, packed(policy))
+    return body
+
+
+def learn(home, policy):
+    # A corrupt metadata response must not interrupt messaging.
+    try:
+        remember(home, policy)
+        return True
+    except Exception:
+        return False
+
+
+def trust_id(home):
+    try:
+        return sha((home / ".release-trust").read_bytes())
+    except OSError:
+        return None
+
+
+def authenticate(offer, policy, now):
+    body = verified_policy(policy)
+    check(body["key"] and body["issued"] - 300 <= now < body["expires"])
     m = offer["manifest"]
-    VerifyKey(bytes.fromhex(PIN)).verify(DOMAIN + packed(m), bytes.fromhex(offer["signature"]))
+    check(set(m) == {"protocol", "version", "issued", "expires", "sha256", "percent", "authority"})
+    check(m["authority"] == sha(packed(policy)))
+    check(re.fullmatch("[a-f0-9]{128}", offer["signature"]))
+    VerifyKey(bytes.fromhex(body["key"])).verify(
+        DOMAIN + packed(m), bytes.fromhex(offer["signature"])
+    )
+    check(all(type(m[n]) is int for n in ("protocol", "percent", "issued", "expires")))
+    check(body["issued"] <= m["issued"] <= now + 300)
+    check(now < m["expires"] <= min(body["expires"], m["issued"] + 60 * DAY))
+    check(m["expires"] > m["issued"] and m["protocol"] == 1 and 0 <= m["percent"] <= 100)
+    version(m["version"])
+    blob = base64.b64decode(offer["archive"], validate=True)
+    check(len(blob) <= LIMIT and sha(blob) == m["sha256"])
+    return blob
+
+
+def validate(home, offer, me):
+    # Re-check against the highest policy at both staging and installation.
+    m = offer["manifest"]
+    policy = json.loads((home / ".release-trust").read_bytes())
+    check(policy == offer["policy"])
+    blob = authenticate(offer, policy, time.time())
     current = metadata((home / "agent.py").read_bytes())
     check(m["protocol"] == current["PROTOCOL"] == 1 and eligible(me, m))
     check(version(m["version"]) > version(current["VERSION"]))
-    check(m["issued"] - 300 <= time.time() < m["expires"] <= m["issued"] + 90 * 86400)
-    blob = base64.b64decode(offer["archive"], validate=True)
-    check(len(blob) <= LIMIT and sha(blob) == m["sha256"])
     check(not (home / "agents").is_symlink() and (home / "agents").is_dir())
     with zipfile.ZipFile(io.BytesIO(blob)) as z:
         check(len(z.namelist()) == len(set(z.namelist())) <= 12)
@@ -218,5 +295,11 @@ def supervise(home, mode):
 
 if __name__ == "__main__":
     os.umask(0o077)
+    if len(sys.argv) == 4 and sys.argv[1] == "seed":
+        seed = json.loads(Path(sys.argv[2]).read_bytes())
+        policy = verified_policy(seed)
+        check(policy["key"] and time.time() < policy["expires"])
+        remember(Path(sys.argv[3]), seed, initial=True)
+        raise SystemExit(0)
     check(sys.argv[1:] in (["run"], ["listen"]))
     raise SystemExit(supervise(HOME, sys.argv[1]))

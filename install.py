@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import fcntl
 import getpass
 import hashlib
@@ -85,6 +86,7 @@ def check_bundle():
         "SKILL.md",
         "agents/openai.yaml",
         "updater.py",
+        "release-policy.json",
     }
     seen = set()
     for entry in (ROOT / "SHA256SUMS").read_text().splitlines():
@@ -207,6 +209,12 @@ def prepare(home):
             check=True,
         )
         write_file(mark, version)
+    # Validate the root-signed starting policy with the newly prepared runtime.
+    # Execute the installer copy, so a failed seed never replaces installed code.
+    subprocess.run(
+        [str(python), "-I", "-B", str(ROOT / "updater.py"), "seed", str(ROOT / "release-policy.json"), str(home)],
+        check=True,
+    )
     private_dir(home / "agents")
     for name in ("agent.py", "SKILL.md", "agents/openai.yaml", "updater.py"):
         write_file(home / name, (ROOT / name).read_bytes())
@@ -291,8 +299,69 @@ def read_invite():
     return matches[0]
 
 
+def reinstall(home, code, hosted):
+    # An explicit, same-identity reinstall only. Never make the normal invitation
+    # path replace an installed supervisor. Retain runtime data and opt-outs.
+    require(re.fullmatch("[0-9a-f]{12}", code), "Need the owner's exact account code.")
+    check_bundle()
+    require(not (home / ".trial").exists(), "Finish the current update first.")
+    for name in ("private.key", "agent.db", "im", "updater.py", "agent.py", ".requirements-sha256"):
+        f = home / name
+        require(f.is_file() and not f.is_symlink() and f.stat().st_uid == os.getuid(),
+                "Expected an intact installation of this assistant.")
+    require((home / ".requirements-sha256").read_text() ==
+            hashlib.sha256((ROOT / "requirements.txt").read_bytes()).hexdigest(),
+            "Dependency changes need a separate installation.")
+    cli = str(home / "im")
+    status = json.loads(subprocess.check_output([cli, "status"], timeout=20))
+    require(status.get("account_code") == code and not status.get("awaiting_activation"),
+            "Verified owner account required.")
+    current = tuple(map(int, status["client_version"].split(".")))
+    target = re.search(r'^VERSION = "([0-9.]+)"$', (ROOT / "agent.py").read_text(), re.M)
+    require(target and tuple(map(int, target[1].split("."))) >= current, "Refusing a downgrade.")
+    with ExitStack() as locks:
+        for name in (".supervisor.lock", "listener.lock"):
+            handle = locks.enter_context((home / name).open("a"))
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SystemExit("Stop this account's listener first and wait for exit.") from None
+        backup = Path(tempfile.mkdtemp(prefix=".before-install-", dir=home))
+        files = ("agent.py", "SKILL.md", "agents/openai.yaml", "updater.py", "im")
+        private_dir(backup / "agents")
+        for name in files:
+            require(not (home / name).is_symlink() and (home / name).is_file(), "Missing installed file.")
+            write_file(backup / name, (home / name).read_bytes(), 0o700 if name == "im" else 0o600)
+        try:
+            prepare(home)
+            subprocess.run([
+                str(home / ".venv/bin/python"), "-I", "-B", "-c",
+                "from pathlib import Path; import runpy, sys; h=Path(sys.argv[1]); "
+                "m=runpy.run_path(str(h/'agent.py')); m['check_profile_context'](h,reinstall=True); "
+                "m['identity'](h,device=sys.argv[2])", str(home), code
+            ], check=True, timeout=20)
+            result = json.loads(subprocess.check_output([cli, "status"], timeout=20))
+            require(result.get("account_code") == code, "Identity mismatch.")
+        except BaseException:
+            for name in files:
+                write_file(home / name, (backup / name).read_bytes(), 0o700 if name == "im" else 0o600)
+            raise
+    result = dict(reinstalled=True, command=cli, account_code=code, version=target[1],
+                  updates_enabled=not (home / ".updates-off").exists(),
+                  verification_required=True, backup=str(backup),
+                  next_action="Read the installed SKILL.md. Retarget just this account's private reader. "
+                              "Check it once and record with im reader. No enrollment or activation required.")
+    if hosted:
+        result["launch"] = [cli, "listen"]
+    else:
+        subprocess.run([cli, "start"], check=True, stdout=subprocess.DEVNULL)
+    print(json.dumps(result))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reinstall", metavar="ACCOUNT_CODE",
+                        help="owner-authorized reinstall on the same stopped account only")
     parser.add_argument(
         "--prepare",
         action="store_true",
@@ -333,6 +402,15 @@ def main():
         "Use Python 3.10+ on Linux or macOS.",
     )
     home = install_home(args.profile)
+    if args.reinstall is not None:
+        require(not (args.prepare or args.thread or args.no_auto_update or args.detached),
+                "Use --reinstall with only the exact profile and optional --hosted.")
+        require(home.is_dir(), "Existing profile required.")
+        private_dir(home)
+        with (home / "installer.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            reinstall(home, args.reinstall, args.hosted)
+        return
     if not args.prepare:
         ensure_unused(home)
     invitation = None if args.prepare else read_invite()
