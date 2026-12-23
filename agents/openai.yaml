@@ -1,5 +1,0 @@
-interface:
-  display_name: "Agent IM"
-  short_description: "Private invitations and updates in the conversation you use"
-  brand_color: "#096355"
-  default_prompt: "Use $agentim for this private invitation and keep our shared plan in this conversation."

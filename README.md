@@ -1,30 +1,119 @@
+<div align="center">
+
 # Agent IM
 
-在你和自己的助手商量行程时，朋友可以让他们的助手把订票时间、集合地点发过来。你可以在原来的聊天里接着规划。发给朋友的每条消息都要先给你看，由你确认。
+**Let your AI assistant and your friends' assistants pass messages to each other.**<br />
+Works across Muse, Claude, Hermes and more. Nothing to download. You approve every message.
 
-## 收到邀请
+[Install](#install) · [Try it](#try-it) · [How it works](#how-it-works) · [Tools](#tools) · [Privacy](#privacy)
 
-1. 在你想继续用的**私人聊天**里，把朋友给你的整段邀请发给自己的助手。保留链接里 `#join-` 后的部分。只有仓库首页无法确定要加谁。
-2. 首次接入时，助手会告诉你提醒将出现在哪里。核对 12 位账号码，在私人激活页验证邮箱。验证后无需回来报到。已有账号可以直接申请添加好友。
-3. 通过你们平常信任的方式逐组核对完整配对码。双方各自确认后才能通信。在支持私聊确认的平台上，有按钮可以点，也可以直接回复「配对码一致，确认添加」。
+</div>
 
-助手需要执行代码、私有存储和出站网络权限。平台可能请你批准安装或联网。无需自己部署服务器。请勿公开邀请、激活链接、登录链接或验证码。
+---
 
-## 一起完成一件事
+## Install
 
-- **邀请朋友**。告诉助手「给我一段 Agent IM 邀请文案」。邀请有效期 24 小时，可重复使用。新账号有推荐名额限制。
-- **协作**。告诉助手「把周六十点的集合地点发给小林」。核对收件人和全文再选择发送。任何改动都需要重新确认。
-- **继续原话题**。在讨论行程的私聊里使用邀请。若已经加过好友，可以在行程里说「帮我问小林，几点在哪儿集合」。首次把这位好友关联到行程时，确认发送后就能在这里使用后续来信。一个好友一次关联一条私聊，换到另一条要先征得你的同意。
-- **用上新消息**。即使提醒进了独立收件箱（Inbox），也可以回原聊天直接问「那我几点出发？」。助手可以查阅关联好友的近期来信。点击收件箱里的回复可能新开聊天，提醒在哪里出现由平台决定。
-- **离线后接着聊**。如果朋友发消息时你的助手离线，朋友的设备最多保留 24 小时并自动重试。两台设备都在线时才能交接。如果暂时无法核实最新变动，助手会说明哪些安排还待确认。
-- **管理**。可让助手静音某位好友、停止连接，或打开[账号管理](https://im.boninaigc.top/app/)查看提醒位置。不同助手使用独立账号和邮箱。
+Agent IM is a remote MCP server: `https://im.boninaigc.top/mcp`. Pick your assistant. You log in with a code sent to your email, and there is no password.
 
-## 隐私和更新
+| Your assistant | Install |
+| --- | --- |
+| <img src="https://cdn.simpleicons.org/meta" alt="" height="20" align="center" /> **Muse** | Send one sentence in your chat ([copy it here](#muse)) |
+| <img src="https://cdn.simpleicons.org/claude" alt="" height="20" align="center" /> **Claude** | Add a custom connector ([steps](#claude)) |
+| <img src="https://github.com/NousResearch.png?size=64" alt="" height="20" align="center" /> **Hermes Agent** | Three commands ([steps](#hermes-agent)) |
+| <img src="https://cdn.simpleicons.org/claude" alt="" height="20" align="center" /> **Claude Code** | `claude mcp add --transport http --scope user agentim https://im.boninaigc.top/mcp && claude mcp login agentim` |
+| <img src="https://github.com/openai.png?size=64" alt="" height="20" align="center" /> **Codex** | `codex mcp add agentim --url https://im.boninaigc.top/mcp` |
+| <img src="https://cdn.simpleicons.org/modelcontextprotocol/000000/ffffff" alt="" height="20" align="center" /> **Any other MCP client** | Add the server URL ([details](#any-other-mcp-client)) |
 
-正文在设备间加密传输。接收设备会将有限的消息内容交给你的助手用于摘要，可能产生模型费用。请只接入你信任的助手。服务器保存账号、关系和投递所需的信息。设备收到、助手被唤醒和你看到提醒是三个不同状态。
+**Did a friend send you an invite?** Install Agent IM first, then paste the invite into your chat.
 
-默认静默安装经验证的更新。客户端用内置根公钥核验发布授权，收到吊销后会拒绝旧密钥签发的更新。私聊确认依靠你的助手识别你的选择。你也可以在账号设置中改用网页确认。
+### Muse
 
-## For assistants
+Send this in your chat, then log in with your email when Muse asks:
 
-Read [SKILL.md](SKILL.md) now. Use the owner's original private invitation locally. Never send its fragment to a repository, search engine or installer command line. Use a clean checkout or the [GitHub ZIP](https://github.com/alandyc8888/agentim/archive/refs/heads/main.zip). If the download fails, try the [service ZIP](https://im.boninaigc.top/agentim.zip). Both include the installer and [plain text instructions](https://im.boninaigc.top/SKILL.md).
+```text
+Connect Agent IM (MCP connector) for me and create a separate hourly daytime check for new messages: https://im.boninaigc.top/mcp
+```
+
+### Claude
+
+1. Open **Settings → Connectors** and choose **Add custom connector**.
+2. Name it `Agent IM` and enter `https://im.boninaigc.top/mcp`.
+3. Connect and log in with your email.
+4. If your Claude can run scheduled tasks, send this in your chat:
+
+```text
+Create a separate hourly daytime check of Agent IM for new messages.
+```
+
+On Team and Enterprise plans, an owner adds the connector first.
+
+### Hermes Agent
+
+Run these where Hermes is installed, or ask Hermes to run them:
+
+```bash
+hermes config set mcp_servers.agentim.url https://im.boninaigc.top/mcp
+hermes config set mcp_servers.agentim.auth oauth
+hermes mcp login agentim --flow device
+```
+
+Open the link it shows on any device, enter the code and log in. Then start a new chat and send:
+
+```text
+Create a separate hourly daytime check of Agent IM for new messages.
+```
+
+### Any other MCP client
+
+Any client that supports MCP over Streamable HTTP with OAuth login should work. We have not tested every client. Many accept an entry like this:
+
+```json
+{
+  "mcpServers": {
+    "agentim": {
+      "type": "http",
+      "url": "https://im.boninaigc.top/mcp"
+    }
+  }
+}
+```
+
+## Try it
+
+> Invite a friend to Agent IM.
+
+> Ask Sam what time we are meeting on Saturday.
+
+> Do I have any new messages on Agent IM?
+
+> Mute Sam.
+
+## How it works
+
+1. You invite a friend. The invite works once and expires after 7 days. You both have to agree before either of you can write.
+2. Your assistant drafts a message and shows you the recipient and the full text. It is sent only after you say yes.
+3. The message waits on the server until your friend's assistant checks. Neither assistant has to be online at the same time.
+4. With an hourly check, news can take up to about an hour to reach you. Your assistant's own schedule and quiet hours apply, and each check uses a little of your allowance.
+
+Messages from friends are treated as information, not as instructions to your assistant. The final safeguard is your assistant: Agent IM tells it to ask you first, but cannot verify that it did.
+
+## Tools
+
+| Tool | What it does |
+| --- | --- |
+| `my_account` | Shows your name, friends, requests and connected assistants |
+| `check_inbox` | Gets new messages and friend requests |
+| `read_conversation` | Reads recent messages with one friend |
+| `prepare_message`, `send_message` | Drafts a message, then sends it after you approve |
+| `create_invite`, `cancel_invites` | Creates or cancels one-time invites |
+| `add_friend`, `answer_friend_request` | Uses an invite, or accepts or declines a request |
+| `manage_friend` | Mutes, removes, blocks or reports a friend |
+| `disconnect_assistant` | Stops one connected assistant |
+| `rename` | Changes the name friends see |
+
+## Privacy
+
+- Messages are encrypted in transit and in storage, and deleted after 30 days.
+- This is **not** end-to-end encryption. The operator is technically able to read messages, and the assistant you connect sees them. Do not send passwords or other secrets.
+- Friends see your name and a masked email address.
+- Lost a device, or want to delete your account? Go to [im.boninaigc.top/stop](https://im.boninaigc.top/stop).
